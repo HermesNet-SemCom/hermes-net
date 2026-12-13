@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use hermes_guard::NodeIdentity;
+use hermes_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
 use hermes_transport::{Transport, UdpTransport};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -44,6 +44,10 @@ pub struct PeerInfo {
     pub peer_addr: String,
     /// UNIX timestamp in milliseconds when the current forward-secret session was established.
     pub established_at_ms: u64,
+    /// Authenticated semantic knowledge-base / codebook profile advertised by this peer (`None` for legacy peers).
+    pub semantic_profile: Option<SemanticProfile>,
+    /// Semantic alignment status between this port and the remote peer.
+    pub alignment: AlignmentStatus,
 }
 
 /// Per-message transmission options controlling compression, criticality, and task routing.
@@ -111,6 +115,10 @@ pub struct HermesPortConfig {
     pub fec_config: Option<FecConfig>,
     /// Optional interval for encrypted in-band link telemetry probes (default `Some(250ms)`).
     pub telemetry_interval: Option<Duration>,
+    /// Optional semantic knowledge-base / codebook profile advertised in signed handshakes.
+    pub semantic_profile: Option<SemanticProfile>,
+    /// Handshake gate policy governing version drift, ontology mismatch, and legacy peers.
+    pub alignment_policy: AlignmentPolicy,
 }
 
 impl HermesPortConfig {
@@ -130,6 +138,8 @@ impl HermesPortConfig {
             queue_policy: OutboundQueuePolicy::default(),
             fec_config: None,
             telemetry_interval: Some(Duration::from_millis(250)),
+            semantic_profile: None,
+            alignment_policy: AlignmentPolicy::default(),
         }
     }
 
@@ -202,6 +212,18 @@ impl HermesPortConfig {
         self.telemetry_interval = interval;
         self
     }
+
+    /// Configures the node's authenticated semantic knowledge-base / codebook profile.
+    pub fn with_semantic_profile(mut self, profile: Option<SemanticProfile>) -> Self {
+        self.semantic_profile = profile;
+        self
+    }
+
+    /// Configures the handshake semantic [`AlignmentPolicy`].
+    pub fn with_alignment_policy(mut self, policy: AlignmentPolicy) -> Self {
+        self.alignment_policy = policy;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -212,6 +234,7 @@ pub(super) struct HermesPortStats {
     pub(super) packets_dropped_crypto: AtomicU64,
     pub(super) packets_dropped_replay: AtomicU64,
     pub(super) packets_dropped_malformed: AtomicU64,
+    pub(super) packets_dropped_alignment: AtomicU64,
     pub(super) handshakes_completed: AtomicU64,
     pub(super) partial_packets_delivered: AtomicU64,
     pub(super) packets_superseded_stale: AtomicU64,
@@ -233,6 +256,8 @@ pub struct HermesPortStatsSnapshot {
     pub packets_dropped_replay: u64,
     /// Inbound datagrams silently dropped due to bad magic, version, task filter, or malformed structure.
     pub packets_dropped_malformed: u64,
+    /// Authenticated handshakes rejected by the configured [`AlignmentPolicy`].
+    pub packets_dropped_alignment: u64,
     /// Total forward-secret peer handshakes completed since startup (including reconnects).
     pub handshakes_completed: u64,
     /// Fragmented `LatentTensor` messages delivered via ISFR prefix-partial delivery.
@@ -253,6 +278,7 @@ impl HermesPortStats {
             packets_dropped_crypto: self.packets_dropped_crypto.load(Ordering::Relaxed),
             packets_dropped_replay: self.packets_dropped_replay.load(Ordering::Relaxed),
             packets_dropped_malformed: self.packets_dropped_malformed.load(Ordering::Relaxed),
+            packets_dropped_alignment: self.packets_dropped_alignment.load(Ordering::Relaxed),
             handshakes_completed: self.handshakes_completed.load(Ordering::Relaxed),
             partial_packets_delivered: self.partial_packets_delivered.load(Ordering::Relaxed),
             packets_superseded_stale: self.packets_superseded_stale.load(Ordering::Relaxed),
@@ -281,6 +307,7 @@ pub(super) enum RuntimeCommand {
     RemovePeer([u8; 32]),
     SubscribeTask(u32),
     UnsubscribeTask(u32),
+    UpdateSemanticProfile(Option<SemanticProfile>),
 }
 
 /// Black-box semantic communication port encapsulating multi-peer handshake, AEAD pipeline,
@@ -357,6 +384,18 @@ impl HermesSender {
     pub async fn unsubscribe_task(&self, task_id: u32) -> HermesResult<()> {
         self.cmd_tx
             .send(RuntimeCommand::UnsubscribeTask(task_id))
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Updates this node's [`SemanticProfile`] (e.g., after online MetaCom codebook evolution)
+    /// and initiates an authenticated forward-secret re-handshake with all active/pending peers.
+    pub async fn update_semantic_profile(
+        &self,
+        profile: Option<SemanticProfile>,
+    ) -> HermesResult<()> {
+        self.cmd_tx
+            .send(RuntimeCommand::UpdateSemanticProfile(profile))
             .await
             .map_err(|_| HermesError::ChannelClosed)
     }
@@ -672,6 +711,15 @@ impl HermesPort {
     /// Unsubscribes from `task_id`.
     pub async fn unsubscribe_task(&self, task_id: u32) -> HermesResult<()> {
         self.sender.unsubscribe_task(task_id).await
+    }
+
+    /// Updates this node's [`SemanticProfile`] and initiates authenticated hot re-handshakes
+    /// with all active and pending peers.
+    pub async fn update_semantic_profile(
+        &self,
+        profile: Option<SemanticProfile>,
+    ) -> HermesResult<()> {
+        self.sender.update_semantic_profile(profile).await
     }
 
     /// Returns currently established authenticated peers.

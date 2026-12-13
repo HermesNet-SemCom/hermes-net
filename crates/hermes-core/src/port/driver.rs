@@ -18,8 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
 use hermes_guard::{
-    cipher_from_key, Encrypted, GuardError, GuardedPacket, HandshakeSession, NodeIdentity,
-    ReplayFilter, SignedHandshakeMessage, HANDSHAKE_MSG_LEN,
+    cipher_from_key, AlignmentStatus, Encrypted, GuardError, GuardedPacket, HandshakeSession,
+    NodeIdentity, ReplayFilter, SemanticProfile, SignedHandshakeMessage, HANDSHAKE_EXT_MSG_LEN,
+    HANDSHAKE_MSG_LEN,
 };
 use hermes_transport::Transport;
 use tokio::sync::{mpsc, watch};
@@ -43,8 +44,10 @@ use crate::port::{
 use crate::telemetry::{LinkMetrics, PeerTelemetryTracker, TelemetryFrame};
 use crate::HermesError;
 
-/// Exact wire size of an authenticated handshake frame (`56B header + 105B signed key share`).
+/// Exact wire size of a legacy v1 handshake frame (`56B header + 105B signed key share`).
 const HANDSHAKE_WIRE_LEN: usize = PACKET_HEADER_SIZE + HANDSHAKE_MSG_LEN;
+/// Exact wire size of an extended v2 handshake frame (`56B header + 147B signed key share + profile`).
+const HANDSHAKE_EXT_WIRE_LEN: usize = PACKET_HEADER_SIZE + HANDSHAKE_EXT_MSG_LEN;
 
 struct TaskAbortGuard(JoinHandle<()>);
 
@@ -77,6 +80,8 @@ struct PeerSession {
     peer_ephemeral_pubkey: [u8; 32],
     peer_handshake_timestamp_ms: u64,
     established_at_ms: u64,
+    semantic_profile: Option<SemanticProfile>,
+    alignment: AlignmentStatus,
     cached_reply_handshake: Bytes,
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
@@ -122,15 +127,26 @@ struct PendingHandshake {
 }
 
 impl PendingHandshake {
-    fn create(identity: &NodeIdentity, task_id: u32, is_initiator_hint: bool) -> Self {
+    fn create(
+        identity: &NodeIdentity,
+        task_id: u32,
+        is_initiator_hint: bool,
+        semantic_profile: Option<SemanticProfile>,
+    ) -> Self {
         let session = HandshakeSession::new();
         let now = now_ms();
-        let signed = session.create_signed_message(identity, now, is_initiator_hint);
+        let signed = session.create_signed_message_with_profile(
+            identity,
+            now,
+            is_initiator_hint,
+            semantic_profile,
+        );
         let header = PacketHeader::new(FLAG_HANDSHAKE, task_id, 0, now, identity.node_id());
+        let encoded_msg = signed.encode();
 
-        let mut buf = BytesMut::with_capacity(HANDSHAKE_WIRE_LEN);
+        let mut buf = BytesMut::with_capacity(PACKET_HEADER_SIZE + encoded_msg.len());
         buf.put_slice(&header.to_bytes());
-        buf.put_slice(&signed.encode());
+        buf.put_slice(&encoded_msg);
 
         Self {
             session,
@@ -377,13 +393,54 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn start_dial(&mut self, peer_addr: String) {
-        let hs = PendingHandshake::create(&self.config.identity, self.config.task_id, true);
+        let hs = PendingHandshake::create(
+            &self.config.identity,
+            self.config.task_id,
+            true,
+            self.config.semantic_profile,
+        );
         let frame = hs.cached_frame.clone();
         self.pending_dials.insert(peer_addr.clone(), hs);
         let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
             peer_addr,
             frame,
         });
+    }
+
+    fn handle_update_semantic_profile(&mut self, new_profile: Option<SemanticProfile>) {
+        self.config.semantic_profile = new_profile;
+
+        // Collect all known peer addresses (active + pending) to initiate hot re-handshakes.
+        let mut target_addrs: HashSet<String> = self
+            .peers
+            .values()
+            .map(|p| p.peer_addr.clone())
+            .collect();
+        target_addrs.extend(self.pending_dials.keys().cloned());
+
+        // Immediately re-evaluate alignment on active sessions against our updated profile.
+        let local_profile = self.config.semantic_profile;
+        let policy = self.config.alignment_policy;
+        let mut evicted = false;
+        self.peers.retain(|_, peer| {
+            let status =
+                AlignmentStatus::evaluate(local_profile.as_ref(), peer.semantic_profile.as_ref());
+            peer.alignment = status;
+            if !policy.allows(status) {
+                evicted = true;
+                false
+            } else {
+                true
+            }
+        });
+        if evicted || !self.peers.is_empty() {
+            self.sync_peer_view();
+            self.sync_link_metrics();
+        }
+
+        for addr in target_addrs {
+            self.start_dial(addr);
+        }
     }
 
     fn handle_command(&mut self, cmd: RuntimeCommand) {
@@ -401,6 +458,9 @@ impl<T: Transport> PortDriver<T> {
             }
             RuntimeCommand::UnsubscribeTask(tid) => {
                 self.subscribed_tasks.remove(&tid);
+            }
+            RuntimeCommand::UpdateSemanticProfile(profile) => {
+                self.handle_update_semantic_profile(profile);
             }
             RuntimeCommand::Send(req) => self.dispatch_outbound(req),
         }
@@ -448,7 +508,7 @@ impl<T: Transport> PortDriver<T> {
         header: &PacketHeader,
         raw: &[u8],
     ) {
-        if raw.len() != HANDSHAKE_WIRE_LEN {
+        if raw.len() != HANDSHAKE_WIRE_LEN && raw.len() != HANDSHAKE_EXT_WIRE_LEN {
             self.stats
                 .packets_dropped_malformed
                 .fetch_add(1, Ordering::Relaxed);
@@ -495,14 +555,54 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
+        let alignment = AlignmentStatus::evaluate(
+            self.config.semantic_profile.as_ref(),
+            signed_msg.semantic_profile.as_ref(),
+        );
+        if !self.config.alignment_policy.allows(alignment) {
+            self.stats
+                .packets_dropped_alignment
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                src_addr,
+                ?alignment,
+                policy = ?self.config.alignment_policy,
+                "rejected peer handshake due to semantic alignment policy"
+            );
+            if self.peers.remove(&header.source_node).is_some() {
+                self.sync_peer_view();
+                self.sync_link_metrics();
+            }
+            return;
+        }
+        if !alignment.is_aligned() {
+            debug!(src_addr, ?alignment, "accepted non-aligned peer under policy");
+        }
+
         if let Some(active) = self.peers.get_mut(&header.source_node) {
             if active.peer_ephemeral_pubkey == signed_msg.ephemeral_pubkey {
-                active.peer_addr = src_addr.to_string();
-                self.pending_dials.remove(src_addr);
+                let changed = active.peer_addr != src_addr
+                    || active.semantic_profile != signed_msg.semantic_profile
+                    || active.alignment != alignment;
+                if changed {
+                    active.peer_addr = src_addr.to_string();
+                    active.semantic_profile = signed_msg.semantic_profile;
+                    active.alignment = alignment;
+                }
+                // If we have an active hot re-handshake pending for this peer, do NOT cancel it
+                // on a delayed duplicate of the peer's previous handshake; re-send our new dial.
+                let reply_frame = self
+                    .pending_dials
+                    .get(src_addr)
+                    .map(|p| p.cached_frame.clone())
+                    .unwrap_or_else(|| active.cached_reply_handshake.clone());
                 let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
                     peer_addr: src_addr.to_string(),
-                    frame: active.cached_reply_handshake.clone(),
+                    frame: reply_frame,
                 });
+                if changed {
+                    self.sync_peer_view();
+                }
                 return;
             }
 
@@ -516,7 +616,12 @@ impl<T: Transport> PortDriver<T> {
         }
 
         let hs = self.pending_dials.remove(src_addr).unwrap_or_else(|| {
-            PendingHandshake::create(&self.config.identity, header.task_id, false)
+            PendingHandshake::create(
+                &self.config.identity,
+                header.task_id,
+                false,
+                self.config.semantic_profile,
+            )
         });
         let reply_frame = hs.cached_frame.clone();
 
@@ -546,6 +651,8 @@ impl<T: Transport> PortDriver<T> {
             peer_ephemeral_pubkey: signed_msg.ephemeral_pubkey,
             peer_handshake_timestamp_ms: header.timestamp_ms,
             established_at_ms: now,
+            semantic_profile: signed_msg.semantic_profile,
+            alignment,
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
@@ -939,6 +1046,8 @@ impl<T: Transport> PortDriver<T> {
                 node_id: p.peer_node_id,
                 peer_addr: p.peer_addr.clone(),
                 established_at_ms: p.established_at_ms,
+                semantic_profile: p.semantic_profile,
+                alignment: p.alignment,
             })
             .collect();
         let count = snapshot.len();

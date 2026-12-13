@@ -16,8 +16,11 @@
 //!   ([`SemanticGate`]) and freshness-first outbound scheduling ([`OutboundQueuePolicy`]).
 //! - [`telemetry`]: Encrypted cross-layer link telemetry (`FLAG_TELEMETRY`) exposing EWMA RTT,
 //!   jitter, loss rate, and Semantic ABR recommendations ([`LinkMetrics`], [`LinkAdvice`]).
+//! - [`discovery`]: Zero-dependency Ed25519-signed LAN peer discovery (`LanDiscovery`,
+//!   `DiscoveryBeacon`) over UDP multicast/unicast with automatic same-task dialing.
 //! - [`port`]: Black-box multi-peer [`HermesPort`] and cloneable [`HermesSender`] encapsulating
-//!   Ed25519+X25519 handshakes, per-peer AEAD keys & replay windows, and task-domain Pub/Sub.
+//!   Ed25519+X25519 handshakes, authenticated [`SemanticProfile`] negotiation & hot re-handshake,
+//!   per-peer AEAD keys & replay windows, and task-domain Pub/Sub.
 //!
 //! # Example
 //!
@@ -60,6 +63,7 @@
 #![warn(missing_docs)]
 
 pub mod aois;
+pub mod discovery;
 pub mod error;
 pub mod fec;
 pub mod fragment;
@@ -71,7 +75,12 @@ pub mod telemetry;
 pub use aois::{
     cosine_similarity_f32, GateDecision, OutboundQueuePolicy, SemanticGate, SemanticGateConfig,
 };
+pub use discovery::{
+    DiscoveredPeer, DiscoveryBeacon, LanDiscovery, LanDiscoveryConfig, LanDiscoveryStats,
+    DEFAULT_DISCOVERY_MULTICAST, DEFAULT_DISCOVERY_PORT, DISCOVERY_MAGIC, DISCOVERY_VERSION,
+};
 pub use error::{HermesError, HermesResult};
+pub use hermes_guard::{AlignmentPolicy, AlignmentStatus, SemanticProfile};
 pub use fec::{
     generate_prefix_fec_shards, rs_encode_parity, rs_recover_data, FecConfig, FecParityHeader,
     FEC_PARITY_HEADER_LEN, MAX_RS_SHARDS,

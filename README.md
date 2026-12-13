@@ -1,4 +1,4 @@
-# Hermes-Net (`v0.3.0`)
+# Hermes-Net (`v0.4.0`)
 
 > **A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems (MAS) and edge intelligence.**
 
@@ -9,10 +9,10 @@ Hermes-Net provides a high-performance, cryptographically authenticated, replay-
 ## Core Design Principles
 
 1. **Dynamic Envelope over Deep Generics** — All payloads travel inside a uniform binary `SemanticPacket` (`LatentTensor`, `DiscreteTokens`, `RawBytes`) with compact big-endian headers, optional LZ4 compression, online `FP16`/`INT8` quantization, model-agnostic ISFR prefix truncation, and zero-copy `Bytes::slice` decoding—keeping neural encoders cleanly decoupled in user space.
-2. **High-Cohesion Black-Box Encapsulation** — Multi-peer session handshakes, AEAD encryption, 64-bit sliding-window replay defense, MTU-safe fragmentation, pure-Rust GF(2⁸) Prefix UEP-FEC, AoIS freshness scheduling, encrypted cross-layer link telemetry, hot peer reconnection, and full-duplex async I/O are encapsulated inside `HermesPort`.
+2. **High-Cohesion Black-Box Encapsulation** — Multi-peer session handshakes, authenticated KB/codebook alignment & hot re-handshake, AEAD encryption, 64-bit sliding-window replay defense, MTU-safe fragmentation, pure-Rust GF(2⁸) Prefix UEP-FEC, AoIS freshness scheduling, encrypted cross-layer link telemetry, signed LAN peer discovery, and full-duplex async I/O are encapsulated cleanly around `HermesPort`.
 3. **Serious Cryptography + Typestate Enforcement** — Zero plaintext data or control bypasses:
-   - **Ed25519** mutual node identity authentication (`NodeIdentity`)
-   - **X25519 ECDH + HKDF-SHA256** ephemeral key exchange for Perfect Forward Secrecy (`HandshakeSession`)
+   - **Ed25519** mutual node identity authentication (`NodeIdentity`) covering handshakes, `SemanticProfile` alignment metadata, and LAN discovery beacons
+   - **X25519 ECDH + HKDF-SHA256** ephemeral key exchange for Perfect Forward Secrecy (`HandshakeSession`) with backward-compatible v1 (`105 B`) / v2 (`147 B`) domain separation
    - **ChaCha20-Poly1305 AEAD** with compile-time Typestate (`GuardedPacket<Plain>` → `GuardedPacket<Encrypted>`) covering all data, fragments, FEC parity shards (`FLAG_FEC_PARITY`), and link telemetry (`FLAG_TELEMETRY`)
    - **Per-Peer 64-bit Sliding-Window Bitmap + Clock-Drift Filter** (`ReplayFilter`) silently dropping tampered and replayed frames
 4. **Zero-Friction Python Bindings** — Compiled via **PyO3 + Maturin (`abi3-py39`)** on a shared process-wide Tokio runtime with direct C-contiguous memory slicing for NumPy `ndarray` (and PyTorch `Tensor` via `.detach().cpu().numpy()`), releasing the Python GIL on network I/O.
@@ -25,10 +25,13 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 | Research Paper | Adopted Idea | Hermes-Net Implementation |
 | :--- | :--- | :--- |
+| **MetaCom** — *MetaCom: Online Evolving Codebook Semantic Communication for V2X* (*IEEE Comm. Letters*, Nov 2026; [arXiv:2611.15359](https://arxiv.org/abs/2611.15359), [note](docs/papers/06-metacom-2611.15359.md)) | Online EMA + Reptile evolution of discrete semantic codebooks $\mathcal{C}^{(t)}$ requires synchronized codebook versions across collaborating peers without dropping ongoing sessions. | Ed25519-authenticated 42-byte `SemanticProfile` (`kb_hash`, `codebook_version`, `ontology_id`, `feature_dim`) in [handshake.rs](crates/hermes-guard/src/handshake.rs) + hot forward-secret `update_semantic_profile()` re-handshake in [port/driver.rs](crates/hermes-core/src/port/driver.rs). |
+| **Semantic Channel Theory** — *Semantic Channel Theory: Algebraic Fidelity and Broadcast Bottlenecks* ([arXiv:2604.16471](https://arxiv.org/abs/2604.16471), [note](docs/papers/08-semantic-channel-theory-2604.16471.md)) | **Broadcast Semantic Bottleneck Theorem (Prop. 5.9)**: vocabulary/KB mismatch imposes an irreducible fidelity ceiling $F_{\mathrm{Cn}} < 1$ even over noiseless channels, unfixable by FEC. | Handshake-time `AlignmentStatus` (`Aligned`, `VersionDrift`, `OntologyMismatch`, `LegacyUnadvertised`) and enforceable `AlignmentPolicy` gates (`WarnAndAllow`, `OntologyMatchOnly`, `StrictMatch`) in [handshake.rs](crates/hermes-guard/src/handshake.rs) & [port/driver.rs](crates/hermes-core/src/port/driver.rs). |
+| **ResiGLC** — Yao, Dai et al., *Loss-Resilient Semantic Communication over Packet-Loss Networks at Extreme-Low Bandwidth* (*IEEE TMC*, Aug 2026; [arXiv:2608.19590](https://arxiv.org/abs/2608.19590), [note](docs/papers/07-resiglc-2608.19590.md)) | Memoryless i.i.d. packet drops hide FEC cliff failures under correlated wireless bursts; rigorous evaluation requires standardized **3-state Markov** burst channels (`EP1_WLAN`, `EP2_GSM`, `EP3_GSM`). | Seeded `ChannelSimTransport` in [channel_sim.rs](crates/hermes-transport/src/channel_sim.rs) implementing exact ResiGLC Table I 3-state Markov presets, 2-state Gilbert-Elliott, token-bucket bandwidth shaping, and propagation jitter + [v040_burst_channel_ablation.rs](examples/v040_burst_channel_ablation.rs). |
 | **ISFR + SI-UEP** — Zhan et al., *Toward Robust Semantic Communications: Proactive Importance-Ordered Restructuring for Enhanced Unequal Error Protection* ([arXiv:2604.00595](https://arxiv.org/abs/2604.00595), [note](docs/papers/03-isfr-uep-2604.00595.md)) | Prefix-ordered neural representations (e.g., trained with Nested Dropout) concentrate >80% of semantic utility into leading channels, enabling resilient transmission, packet-level UEP, and monotonic truncation without per-packet task feedback. | Pure-Rust GF(2⁸) Cauchy RS Prefix UEP-FEC in [fec.rs](crates/hermes-core/src/fec.rs) + zero-RTT prefix recovery & `DeliveryPolicy::PrefixPartial` in [fragment.rs](crates/hermes-core/src/fragment.rs) + `DTYPE_FP32_PREFIX`/`DTYPE_FP16_PREFIX` truncation in [quantize.rs](crates/hermes-core/src/quantize.rs). |
 | **AoIS** — *Age of Semantic Information-Aware Wireless Transmission for Remote Monitoring Systems* (*IEEE Trans. Wireless Commun.*, 2025; [arXiv:2508.12248](https://arxiv.org/abs/2508.12248), [note](docs/papers/04-aois-2508.12248.md)) | Freshness-first state scheduling, exponential age-weighted cosine-drift gating ($\Delta_{\mathrm{AoIS}} = e^{b\Delta t}(1-\mathrm{Sim})$), and lightweight Lyapunov virtual-queue bandwidth budgeting cut redundant traffic >50% at identical semantic freshness. | `SemanticGate` / `PySemanticGate` + `OutboundQueuePolicy::FreshnessLatestPerTask` in [aois.rs](crates/hermes-core/src/aois.rs) & [port/driver.rs](crates/hermes-core/src/port/driver.rs) (pre-encryption staleness overwriting preserving critical control frames and contiguous RX sequences). |
 | **GoAgentNet** — Chen et al., *Goal-Oriented Multi-Agent Semantic Networking: Unifying Intents, Semantics, and Intelligence* ([arXiv:2512.01035](https://arxiv.org/abs/2512.01035), [note](docs/papers/01-goagentnet-2512.01035.md)) | Decoupling task-domain semantic routing from opaque pipes and closing the cross-layer telemetry loop (`Network -> Semantic Encoder` representation-tier switching). | Multi-peer session mesh + multi-task Pub/Sub in [port/mod.rs](crates/hermes-core/src/port/mod.rs) + encrypted `FLAG_TELEMETRY` RTT/loss estimation & Semantic ABR (`LinkMetrics`, `LinkAdvice`, `auto_adapt=True`) in [telemetry.rs](crates/hermes-core/src/telemetry.rs). |
-| **Secure SemCom Survey** — Meng, Zhang et al., *A Survey of Secure Semantic Communications* (*JNCA*, 2025; [arXiv:2501.00842](https://arxiv.org/abs/2501.00842), [note](docs/papers/05-secure-semcom-survey-2501.00842.md)) | Placing semantic compression *above* authenticated encryption and digital transport *below* it avoids the analog avalanche conflict while defeating eavesdropping, injection, and forged control downgrade attacks. | Strict AEAD-first security boundary in [hermes-guard](crates/hermes-guard/src/cipher.rs), [packet.rs](crates/hermes-core/src/packet.rs), and [port/driver.rs](crates/hermes-core/src/port/driver.rs): all data, fragments, FEC parity shards, and telemetry probes undergo ChaCha20-Poly1305 AEAD + `ReplayFilter` before state mutation or `16 MiB`-capped decompression. |
+| **Secure SemCom Survey** — Meng, Zhang et al., *A Survey of Secure Semantic Communications* (*JNCA*, 2025; [arXiv:2501.00842](https://arxiv.org/abs/2501.00842), [note](docs/papers/05-secure-semcom-survey-2501.00842.md)) | Placing semantic compression *above* authenticated encryption and digital transport *below* it avoids the analog avalanche conflict while defeating eavesdropping, injection, and forged control downgrade attacks. | Strict AEAD-first security boundary in [hermes-guard](crates/hermes-guard/src/cipher.rs), [packet.rs](crates/hermes-core/src/packet.rs), [discovery.rs](crates/hermes-core/src/discovery.rs), and [port/driver.rs](crates/hermes-core/src/port/driver.rs): all data, fragments, FEC parity shards, telemetry probes, and LAN beacons undergo cryptographic authentication before state mutation or `16 MiB`-capped decompression. |
 
 ---
 
@@ -36,30 +39,34 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.3.0)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.4.0)
 ├── crates/
-│   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, typestate AEAD, ReplayFilter
-│   ├── hermes-transport/       # Async `Transport` trait, Tokio `UdpTransport`, `LossyTransport`
-│   ├── hermes-core/            # `packet`, `quantize`, `fec` (GF(2^8) RS), `fragment`, `aois`, `telemetry`, `port`
-│   └── hermes-py/              # PyO3 + NumPy bindings (`PyHermesPort`, `PySemanticGate`) & Maturin `pyproject.toml`
+│   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, SemanticProfile alignment, AEAD, ReplayFilter
+│   ├── hermes-transport/       # Async `Transport` trait, `UdpTransport`, `LossyTransport`, `ChannelSimTransport`
+│   ├── hermes-core/            # `packet`, `quantize`, `fec`, `fragment`, `aois`, `telemetry`, `discovery`, `port`
+│   └── hermes-py/              # PyO3 + NumPy bindings (`PyHermesPort`, `PySemanticGate`, `PyLanDiscovery`)
 ├── examples/
-│   ├── rust_p2p.rs                  # Pure-Rust two-node encrypted P2P tensor echo
-│   ├── v030_semantic_control_bench.rs # 15% loss ablation: Baseline FIFO vs. Hermes v0.3.0 (AoIS + UEP-FEC + Partial)
-│   ├── python_marl_demo.py          # Two-process Python MARL latent tensor exchange & latency check
-│   ├── python_mesh_v020_demo.py     # 3-agent mesh, 128KB fragmentation, LZ4 & FP16/INT8 Python demo
-│   └── python_semantic_abr_demo.py  # v0.3.0 AoIS SemanticGate, prefix truncation & Semantic ABR Python demo
+│   ├── rust_p2p.rs                    # Pure-Rust two-node encrypted P2P tensor echo
+│   ├── v030_semantic_control_bench.rs # 15% loss ablation: Baseline FIFO vs. Hermes v0.3.0
+│   ├── v040_burst_channel_ablation.rs # ResiGLC 3-state Markov (EP1/EP2/EP3) burst-loss ablation
+│   ├── python_marl_demo.py            # Two-process Python MARL latent tensor exchange & latency check
+│   ├── python_mesh_v020_demo.py       # 3-agent mesh, 128KB fragmentation, LZ4 & FP16/INT8 Python demo
+│   ├── python_semantic_abr_demo.py    # v0.3.0 AoIS SemanticGate, prefix truncation & Semantic ABR Python demo
+│   └── python_v040_kb_alignment_demo.py # v0.4.0 KB alignment, hot codebook evolution & signed LAN discovery demo
 ├── tests/
-│   ├── crypto_pipeline_test.rs        # End-to-end AEAD, tamper, and 1,000-packet replay stress tests
-│   ├── integration_loopback_test.rs   # Live UDP loopback, MITM injection, hot-reconnect & lossy WAN tests
-│   ├── v020_mesh_and_semantic_test.rs # Multi-peer mesh, task Pub/Sub, 128KB frag, concurrency & ISFR partial delivery
-│   └── v030_semantic_control_test.rs  # Prefix UEP-FEC recovery, AoIS freshness queue, encrypted telemetry & forgery tests
+│   ├── crypto_pipeline_test.rs                # End-to-end AEAD, tamper, and 1,000-packet replay stress tests
+│   ├── integration_loopback_test.rs           # Live UDP loopback, MITM injection, hot-reconnect & lossy WAN tests
+│   ├── v020_mesh_and_semantic_test.rs         # Multi-peer mesh, task Pub/Sub, 128KB frag, concurrency & ISFR partial delivery
+│   ├── v030_semantic_control_test.rs          # Prefix UEP-FEC recovery, AoIS freshness queue, encrypted telemetry & forgery tests
+│   └── v040_alignment_channel_discovery_test.rs # KB alignment gates, hot re-handshake, ResiGLC bursts & signed LAN discovery
 ├── benches/
 │   └── latency_throughput.rs   # Criterion benchmarks for 1x128 FP32 crypto & UDP loopback RTT
 ├── docs/
 │   ├── v0.1.0-plan.md          # `v0.1.0` MVR plan & acceptance baseline
 │   ├── v0.2.0-plan.md          # `v0.2.0` multi-agent mesh & semantic transport baseline
 │   ├── v0.3.0-plan.md          # `v0.3.0` semantic transmission control & crates.io baseline
-│   └── papers/                 # Frontier semantic communication paper reading notes
+│   ├── v0.4.0-plan.md          # `v0.4.0` KB alignment, ChannelSimTransport & signed LAN discovery baseline
+│   └── papers/                 # Frontier semantic communication paper reading notes (01–08)
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -104,7 +111,7 @@ Requirements: Rust 2021 Edition toolchain (`rustc` / `cargo`).
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 67 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, replay/tamper, and doctest suites
+# Run all 80 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, burst-channel, discovery & doctest suites
 cargo test --workspace
 
 # Run the pure-Rust two-node encrypted UDP echo example
@@ -112,6 +119,9 @@ cargo run --release --example rust_p2p
 
 # Run the v0.3.0 15% packet-loss semantic control ablation benchmark
 cargo run --release --example v030_semantic_control_bench
+
+# Run the v0.4.0 ResiGLC 3-state Markov wireless burst-channel ablation
+cargo run --release --example v040_burst_channel_ablation
 ```
 
 #### Rust Multi-Peer & Quantization Example
@@ -179,26 +189,41 @@ python examples/python_mesh_v020_demo.py
 
 # Run v0.3.0 AoIS SemanticGate + Prefix Truncation + Semantic ABR demo
 python examples/python_semantic_abr_demo.py
+
+# Run v0.4.0 KB Alignment + Hot Codebook Evolution + Signed LAN Discovery demo
+python examples/python_v040_kb_alignment_demo.py
 ```
 
-#### Python API Example (`v0.3.0`)
+#### Python API Example (`v0.4.0`)
 
 ```python
 import numpy as np
-from hermes_net import PyHermesPort, PySemanticGate
+from hermes_net import PyHermesPort, PySemanticGate, compute_kb_hash
 
-# Multi-peer coordinator with ISFR Prefix UEP-FEC, AoIS freshness queue & encrypted telemetry
+# Authenticate codebook/KB version during handshake + enforce alignment policy
+kb_v1 = compute_kb_hash(b"metacom-codebook-epoch-1")
 port = PyHermesPort(
     node_name="coordinator",
     task_id=101,
-    listen_addr="127.0.0.1:8001",
-    peer_addrs=["127.0.0.1:8002", "127.0.0.1:8003"],
+    listen_addr="0.0.0.0:8001",
+    kb_hash=kb_v1,
+    codebook_version=1,
+    ontology_id=7001,
+    feature_dim=128,
+    alignment_policy="strict",   # "warn" | "ontology" | "strict"
     partial_delivery_ratio=0.5,  # ISFR prefix partial delivery on lossy links
     freshness_queue=True,        # AoIS latest-wins overwriting for stale state updates
     fec_prefix_ratio=0.5,        # Pure-Rust GF(2^8) RS protection on leading 50% fragments
     fec_parity_ratio=0.5,        # 50% parity redundancy on the protected prefix
 )
-port.wait_peers(2, timeout_ms=5000)
+
+# Zero-config Ed25519-signed LAN peer discovery (UDP multicast 239.255.72.78:48480)
+discovery = port.start_lan_discovery()
+port.wait_peers(1, timeout_ms=5000)
+
+# Hot codebook evolution triggers authenticated forward-secret re-handshake across peers
+kb_v2 = compute_kb_hash(b"metacom-codebook-epoch-2")
+port.update_semantic_profile(kb_hash=kb_v2, codebook_version=2, ontology_id=7001, feature_dim=128)
 
 # AoIS event-triggered gate suppressing redundant updates under a Lyapunov bandwidth budget
 gate = PySemanticGate(budget_bytes_per_sec=64_000.0, min_aois_threshold=0.05)
@@ -208,11 +233,9 @@ if gate.evaluate(latent)["should_send"]:
     # Auto-adapt quantization & prefix truncation from real-time encrypted link_advice()
     port.send_tensor(latent, auto_adapt=True, compress=True)
 
-# Inspect live cross-layer link telemetry & ABR recommendations
-print(port.link_advice())
-
 # Receive automatically FEC-recovered, reassembled, expanded & dequantized float32 NumPy array
 received = port.recv_tensor(timeout_ms=5000)
+discovery.stop()
 ```
 
 ---
@@ -231,7 +254,8 @@ cargo bench --bench latency_throughput
 | `semantic_crypto_1x128_fp32/seal_and_open_from_wire` (`512 B`) | **`3.09 µs`** (`157.8 MiB/s`) | Detached in-place AEAD encrypt/decrypt + 64-bit replay check |
 | `udp_loopback_e2e_1x128_fp32/encrypted_udp_echo_rtt` (`512 B`) | **`53.8 µs`** (`0.054 ms`, `18.17 MiB/s`) | Rust Criterion live encrypted UDP echo RTT (`-12.7%` vs v0.2.0 via `WireBatch` fast path) |
 | `examples/v030_semantic_control_bench.rs` (`8 KiB` ISFR latent, **15% UDP loss**) | **Baseline: `54.2%` delivered (`24/24` sent)**<br>**Hermes v0.3.0: `100.0%` delivered (`6/24` sent)** | `75%` traffic reduction via AoIS `SemanticGate`, `4` zero-RTT FEC recoveries, `mean_cos = 0.9982` |
-| `examples/python_marl_demo.py` (2 independent Python processes, 200 rounds) | **Median RTT `0.120 ms`** (`p99 = 0.166 ms`, ~`0.060 ms` one-way) | Shared process-wide Tokio runtime; bit-exact verified (`< 1.5 ms` target by >12×) |
+| `examples/v040_burst_channel_ablation.rs` (`4096-dim`, **ResiGLC 3-State Markov**, `seed=2026`) | **`EP2 (GSM ~8%)`**: Baseline `20.0%` → **Hermes `100.0%`**<br>**`EP1 (WLAN ~14%)`**: Baseline `13.3%` → **Hermes `100.0%`**<br>**`EP3 (GSM ~32%)`**: Baseline `6.7%` → **Hermes `86.7%`** | **13× delivery gain** on harsh cellular bursts via `FP16` + Prefix UEP-FEC + `PrefixPartial` (`12–18` zero-RTT FEC recoveries) |
+| `examples/python_marl_demo.py` (2 independent Python processes, 200 rounds) | **Median RTT `0.126 ms`** (~`0.063 ms` one-way) | Shared process-wide Tokio runtime; bit-exact verified (`< 1.5 ms` target by >11×) |
 | `examples/python_mesh_v020_demo.py` (`128 KB` `1×128×256 FP32` over encrypted UDP) | **`~1.5–1.7 ms`** end-to-end | ~110 MTU-safe AEAD fragments, bit-exact |
 | Online `FP16` / `INT8` quantization (`(1, 128)` FP32) | **`FP16 max_err = 0.00094`** (2× smaller)<br>**`INT8 max_err = 0.01233`** (~4× smaller) | Auto-dequantized back to `float32` on receive |
 
@@ -242,15 +266,15 @@ cargo bench --bench latency_throughput
 - **Compile-time Typestate**: Verified via `compile_fail` doctest in `hermes-guard` that `GuardedPacket<Plain>` cannot be passed to encrypted transmit boundaries—enforced uniformly across data, fragments, FEC parity shards, and telemetry probes.
 - **Full-Duplex Concurrency**: `PortDriver` decouples inbound UDP polling from outbound transmission via a dedicated writer task with a high-priority control lane (handshakes + telemetry) and a bounded `WireBatch` data lane, while `hermes-py` shares a single process-wide Tokio runtime (`OnceLock`).
 - **Key Hygiene & Nonce Safety**: Raw 256-bit `SessionKeys` are wiped via `zeroize` on `Drop`; per-peer `send_seq` enforces checked monotonic increment (never wrapping nonces), and AoIS staleness overwriting executes *prior* to sequence allocation.
-- **Tamper, Replay & Forgery Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` injections are silently dropped without poisoning `ReplayFilter` or `LinkMetrics`; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD.
-- **Test, Doc & Packaging Coverage**: **67 / 67** workspace tests & doctests passing, zero Clippy warnings, zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` across all 4 publishable crates.
+- **Tamper, Replay, Forgery & Misalignment Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` / `DiscoveryBeacon` injections are silently dropped without poisoning `ReplayFilter`, `LinkMetrics`, or peer discovery tables; `AlignmentPolicy` blocks KB/ontology mismatches at handshake time; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD.
+- **Test, Doc & Packaging Coverage**: **80 / 80** workspace tests & doctests passing, zero Clippy warnings, zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` across all 4 publishable crates.
 
 ---
 
 ## Documentation & Research Notes
 
-- **Current Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md)
-- **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes covering goal-oriented multi-agent networking (*GoAgentNet*), multi-agent knowledge alignment (*DeKAP*), proactive importance-ordered UEP (*ISFR*), Age of Incorrect Semantics (*AoIS*), and SemCom security (*JNCA 2025 Survey*).
+- **Current Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md) | [docs/v0.4.0-plan.md](docs/v0.4.0-plan.md)
+- **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes covering goal-oriented multi-agent networking (*GoAgentNet*), multi-agent knowledge alignment (*DeKAP*), proactive importance-ordered UEP (*ISFR*), Age of Incorrect Semantics (*AoIS*), SemCom security (*JNCA 2025 Survey*), online evolving codebooks (*MetaCom*), burst-loss resilient SemCom (*ResiGLC*), and algebraic semantic bottlenecks (*Semantic Channel Theory*).
 
 ---
 

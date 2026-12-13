@@ -5,18 +5,21 @@
 
 mod conversion;
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hermes_core::{
-    DeliveryPolicy, FecConfig, HermesError, HermesPort, HermesPortConfig, HermesSender,
-    OutboundQueuePolicy, SemanticGate, SemanticGateConfig, SendOptions,
+    AlignmentPolicy, AlignmentStatus, DeliveryPolicy, FecConfig, HermesError, HermesPort,
+    HermesPortConfig, HermesSender, LanDiscovery, LanDiscoveryConfig, OutboundQueuePolicy,
+    SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions, DEFAULT_DISCOVERY_PORT,
     DEFAULT_MAX_FRAGMENT_PAYLOAD,
 };
+use hermes_guard::NodeIdentity;
 use hermes_transport::UdpTransport;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::conversion::{payload_to_py, py_tensor_to_f32_vec, py_tensor_to_latent};
 
@@ -60,11 +63,89 @@ fn parse_node_id(bytes: &[u8]) -> PyResult<[u8; 32]> {
     })
 }
 
+fn parse_kb_hash(bytes: &[u8]) -> PyResult<[u8; 32]> {
+    bytes.try_into().map_err(|_| {
+        PyValueError::new_err(format!(
+            "kb_hash must be exactly 32 bytes, got {}",
+            bytes.len()
+        ))
+    })
+}
+
+fn parse_alignment_policy(policy: &str) -> PyResult<AlignmentPolicy> {
+    match policy {
+        "warn" | "warn_and_allow" => Ok(AlignmentPolicy::WarnAndAllow),
+        "ontology" | "ontology_match_only" => Ok(AlignmentPolicy::OntologyMatchOnly),
+        "strict" | "strict_match" => Ok(AlignmentPolicy::StrictMatch),
+        other => Err(PyValueError::new_err(format!(
+            "unknown alignment_policy '{other}' (expected 'warn', 'ontology', or 'strict')"
+        ))),
+    }
+}
+
+fn alignment_status_str(status: AlignmentStatus) -> &'static str {
+    match status {
+        AlignmentStatus::Aligned => "aligned",
+        AlignmentStatus::VersionDrift { .. } => "version_drift",
+        AlignmentStatus::OntologyMismatch { .. } => "ontology_mismatch",
+        AlignmentStatus::LegacyUnadvertised => "legacy_unadvertised",
+        _ => "unknown",
+    }
+}
+
+fn build_optional_profile(
+    kb_hash: Option<Vec<u8>>,
+    codebook_version: u32,
+    ontology_id: u32,
+    feature_dim: u16,
+) -> PyResult<Option<SemanticProfile>> {
+    if kb_hash.is_none() && codebook_version == 0 && ontology_id == 0 && feature_dim == 0 {
+        return Ok(None);
+    }
+    let hash = match kb_hash {
+        Some(bytes) => parse_kb_hash(&bytes)?,
+        None => [0u8; 32],
+    };
+    Ok(Some(SemanticProfile::new(
+        hash,
+        codebook_version,
+        ontology_id,
+        feature_dim,
+    )))
+}
+
+fn profile_to_py_dict<'py>(
+    py: Python<'py>,
+    profile: Option<SemanticProfile>,
+) -> PyResult<PyObject> {
+    match profile {
+        None => Ok(py.None()),
+        Some(p) => {
+            let d = PyDict::new_bound(py);
+            d.set_item("kb_hash", PyBytes::new_bound(py, &p.kb_hash))?;
+            d.set_item("codebook_version", p.codebook_version)?;
+            d.set_item("ontology_id", p.ontology_id)?;
+            d.set_item("feature_dim", p.feature_dim)?;
+            Ok(d.into_py(py))
+        }
+    }
+}
+
+/// Computes a deterministic 32-byte SHA-256 `kb_hash` from arbitrary codebook or checkpoint bytes.
+#[pyfunction]
+pub fn compute_kb_hash<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
+    let profile = SemanticProfile::from_codebook_bytes(data, 0, 0, 0);
+    PyBytes::new_bound(py, &profile.kb_hash)
+}
+
 /// High-performance, multi-peer, forward-secret semantic networking port exposed to Python MARL agents.
 #[pyclass]
 pub struct PyHermesPort {
     node_name: String,
     compress_by_default: bool,
+    identity: NodeIdentity,
+    alignment_policy: AlignmentPolicy,
+    semantic_profile: Mutex<Option<SemanticProfile>>,
     sender: HermesSender,
     receiver: Arc<tokio::sync::Mutex<HermesPort>>,
 }
@@ -87,7 +168,12 @@ impl PyHermesPort {
         freshness_queue=false,
         fec_prefix_ratio=None,
         fec_parity_ratio=0.5,
-        telemetry_interval_ms=Some(250)
+        telemetry_interval_ms=Some(250),
+        kb_hash=None,
+        codebook_version=0,
+        ontology_id=0,
+        feature_dim=0,
+        alignment_policy="warn"
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -104,10 +190,19 @@ impl PyHermesPort {
         fec_prefix_ratio: Option<f32>,
         fec_parity_ratio: f32,
         telemetry_interval_ms: Option<u64>,
+        kb_hash: Option<Vec<u8>>,
+        codebook_version: u32,
+        ontology_id: u32,
+        feature_dim: u16,
+        alignment_policy: &str,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
+        let identity = NodeIdentity::generate();
+        let policy_enum = parse_alignment_policy(alignment_policy)?;
+        let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
 
         let mut config = HermesPortConfig::new(task_id)
+            .with_identity(identity.clone())
             .with_compression(compress)
             .with_max_fragment_payload(max_fragment_payload)
             .with_queue_policy(if freshness_queue {
@@ -115,7 +210,9 @@ impl PyHermesPort {
             } else {
                 OutboundQueuePolicy::Fifo
             })
-            .with_telemetry_interval(telemetry_interval_ms.map(Duration::from_millis));
+            .with_telemetry_interval(telemetry_interval_ms.map(Duration::from_millis))
+            .with_semantic_profile(profile)
+            .with_alignment_policy(policy_enum);
 
         if let Some(prefix_ratio) = fec_prefix_ratio {
             config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
@@ -151,6 +248,9 @@ impl PyHermesPort {
         Ok(Self {
             node_name: node_name.to_string(),
             compress_by_default: compress,
+            identity,
+            alignment_policy: policy_enum,
+            semantic_profile: Mutex::new(profile),
             sender,
             receiver: Arc::new(tokio::sync::Mutex::new(port)),
         })
@@ -219,6 +319,113 @@ impl PyHermesPort {
             .map_err(map_hermes_err)
     }
 
+    /// Updates this port's semantic knowledge-base / codebook profile and triggers authenticated
+    /// forward-secret hot re-handshakes with all connected peers.
+    #[pyo3(signature = (kb_hash=None, codebook_version=0, ontology_id=0, feature_dim=0))]
+    pub fn update_semantic_profile(
+        &self,
+        py: Python<'_>,
+        kb_hash: Option<Vec<u8>>,
+        codebook_version: u32,
+        ontology_id: u32,
+        feature_dim: u16,
+    ) -> PyResult<()> {
+        let rt = shared_runtime()?;
+        let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
+        if let Ok(mut guard) = self.semantic_profile.lock() {
+            *guard = profile;
+        }
+        let sender = self.sender.clone();
+        py.allow_threads(|| rt.block_on(sender.update_semantic_profile(profile)))
+            .map_err(map_hermes_err)
+    }
+
+    /// Starts Ed25519-signed LAN peer discovery bound to this port's identity and task domain.
+    #[pyo3(signature = (
+        bind_addr=None,
+        multicast_group=Some("239.255.72.78"),
+        announce_targets=None,
+        filter_task_ids=None,
+        announce_interval_ms=500,
+        peer_ttl_ms=10000,
+        auto_dial=true
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_lan_discovery(
+        &self,
+        py: Python<'_>,
+        bind_addr: Option<String>,
+        multicast_group: Option<&str>,
+        announce_targets: Option<Vec<String>>,
+        filter_task_ids: Option<Vec<u32>>,
+        announce_interval_ms: u64,
+        peer_ttl_ms: u64,
+        auto_dial: bool,
+    ) -> PyResult<PyLanDiscovery> {
+        let rt = shared_runtime()?;
+        let advertise_addr: SocketAddr = self.sender.local_addr().parse().map_err(|e| {
+            PyValueError::new_err(format!("invalid local_addr for discovery: {e}"))
+        })?;
+        let profile = self
+            .semantic_profile
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(None);
+
+        let mut cfg = LanDiscoveryConfig::new(
+            self.identity.clone(),
+            advertise_addr,
+            self.sender.task_id(),
+        )
+        .with_semantic_profile(profile)
+        .with_alignment_policy(self.alignment_policy)
+        .with_announce_interval(Duration::from_millis(announce_interval_ms))
+        .with_peer_ttl(Duration::from_millis(peer_ttl_ms));
+
+        if let Some(addr) = bind_addr {
+            cfg = cfg.with_bind_addr(addr);
+        } else {
+            cfg = cfg.with_bind_addr(format!("0.0.0.0:{DEFAULT_DISCOVERY_PORT}"));
+        }
+
+        let default_targets = match multicast_group {
+            Some(group_str) => {
+                let ip: Ipv4Addr = group_str.parse().map_err(|e| {
+                    PyValueError::new_err(format!("invalid multicast_group IPv4 '{group_str}': {e}"))
+                })?;
+                cfg = cfg.with_multicast_group(Some(ip));
+                vec![format!("{ip}:{DEFAULT_DISCOVERY_PORT}")]
+            }
+            None => {
+                cfg = cfg.with_multicast_group(None);
+                Vec::new()
+            }
+        };
+        cfg = cfg.with_announce_targets(announce_targets.unwrap_or(default_targets));
+
+        if let Some(tasks) = filter_task_ids {
+            cfg = cfg.with_filter_task_ids(Some(tasks));
+        }
+
+        let sender = self.sender.clone();
+        let disc = py
+            .allow_threads(|| {
+                rt.block_on(async move {
+                    if auto_dial {
+                        LanDiscovery::spawn_with_sender(cfg, sender).await
+                    } else {
+                        LanDiscovery::spawn(cfg).await
+                    }
+                })
+            })
+            .map_err(map_hermes_err)?;
+
+        Ok(PyLanDiscovery {
+            local_addr: disc.local_addr().to_string(),
+            inner: Mutex::new(Some(disc)),
+        })
+    }
+
     /// Returns a list of dicts describing currently connected authenticated peers.
     pub fn peers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let items = self.sender.peers();
@@ -228,6 +435,11 @@ impl PyHermesPort {
             d.set_item("node_id", info.node_id.to_vec())?;
             d.set_item("peer_addr", info.peer_addr)?;
             d.set_item("established_at_ms", info.established_at_ms)?;
+            d.set_item("alignment", alignment_status_str(info.alignment))?;
+            d.set_item(
+                "semantic_profile",
+                profile_to_py_dict(py, info.semantic_profile)?,
+            )?;
             list.append(d)?;
         }
         Ok(list)
@@ -442,6 +654,7 @@ impl PyHermesPort {
         dict.set_item("packets_dropped_crypto", snap.packets_dropped_crypto)?;
         dict.set_item("packets_dropped_replay", snap.packets_dropped_replay)?;
         dict.set_item("packets_dropped_malformed", snap.packets_dropped_malformed)?;
+        dict.set_item("packets_dropped_alignment", snap.packets_dropped_alignment)?;
         dict.set_item("handshakes_completed", snap.handshakes_completed)?;
         dict.set_item("partial_packets_delivered", snap.partial_packets_delivered)?;
         dict.set_item("packets_superseded_stale", snap.packets_superseded_stale)?;
@@ -520,9 +733,102 @@ impl PySemanticGate {
     }
 }
 
+/// Ed25519-signed LAN peer discovery service handle exposed to Python agents.
+#[pyclass(name = "PyLanDiscovery")]
+pub struct PyLanDiscovery {
+    local_addr: String,
+    inner: Mutex<Option<LanDiscovery>>,
+}
+
+#[pymethods]
+impl PyLanDiscovery {
+    /// Local UDP address bound by this discovery listener.
+    #[getter]
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    /// Returns a list of dicts describing currently discovered, cryptographically verified peers.
+    pub fn discovered_peers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let peers = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("LanDiscovery lock poisoned"))?
+            .as_ref()
+            .map(LanDiscovery::discovered_peers)
+            .unwrap_or_default();
+
+        let list = PyList::empty_bound(py);
+        for p in peers {
+            let d = PyDict::new_bound(py);
+            d.set_item("node_id", p.node_id.to_vec())?;
+            d.set_item("listen_addr", p.listen_addr)?;
+            d.set_item("task_id", p.task_id)?;
+            d.set_item("alignment", alignment_status_str(p.alignment))?;
+            d.set_item(
+                "semantic_profile",
+                profile_to_py_dict(py, p.semantic_profile)?,
+            )?;
+            d.set_item("last_seen_ms", p.last_seen_ms)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// Returns a dictionary of beacon transmission and security filtering counters.
+    pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let snap = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("LanDiscovery lock poisoned"))?
+            .as_ref()
+            .map(LanDiscovery::stats)
+            .unwrap_or_default();
+        let d = PyDict::new_bound(py);
+        d.set_item("beacons_sent", snap.beacons_sent)?;
+        d.set_item("beacons_accepted", snap.beacons_accepted)?;
+        d.set_item("beacons_dropped_invalid", snap.beacons_dropped_invalid)?;
+        d.set_item("beacons_dropped_filtered", snap.beacons_dropped_filtered)?;
+        d.set_item("peers_auto_dialed", snap.peers_auto_dialed)?;
+        Ok(d)
+    }
+
+    /// Updates the semantic profile advertised in future signed LAN beacons.
+    #[pyo3(signature = (kb_hash=None, codebook_version=0, ontology_id=0, feature_dim=0))]
+    pub fn update_semantic_profile(
+        &self,
+        kb_hash: Option<Vec<u8>>,
+        codebook_version: u32,
+        ontology_id: u32,
+        feature_dim: u16,
+    ) -> PyResult<()> {
+        let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("LanDiscovery lock poisoned"))?;
+        if let Some(disc) = guard.as_ref() {
+            disc.update_semantic_profile(profile);
+        }
+        Ok(())
+    }
+
+    /// Stops the background LAN discovery beacon/listener task immediately.
+    pub fn stop(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("LanDiscovery lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+}
+
 #[pymodule]
 fn hermes_net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHermesPort>()?;
     m.add_class::<PySemanticGate>()?;
+    m.add_class::<PyLanDiscovery>()?;
+    m.add_function(wrap_pyfunction!(compute_kb_hash, m)?)?;
     Ok(())
 }

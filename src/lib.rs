@@ -3,15 +3,17 @@
 //!
 //! This facade crate re-exports the three layered workspace crates in a strictly acyclic DAG:
 //!
-//! - [`guard`] (`hermes-guard`): Ed25519 node identities, X25519+HKDF forward-secret handshakes,
-//!   compile-time typestate ChaCha20-Poly1305 AEAD (`GuardedPacket<Plain>` -> `GuardedPacket<Encrypted>`),
-//!   and 64-bit sliding-window replay defense.
+//! - [`guard`] (`hermes-guard`): Ed25519 node identities, X25519+HKDF forward-secret handshakes
+//!   with authenticated [`guard::SemanticProfile`] KB/codebook negotiation, compile-time typestate
+//!   ChaCha20-Poly1305 AEAD (`GuardedPacket<Plain>` -> `GuardedPacket<Encrypted>`), and 64-bit
+//!   sliding-window replay defense.
 //! - [`transport`] (`hermes-transport`): Async [`transport::Transport`] trait, Tokio
-//!   [`transport::UdpTransport`], and configurable [`transport::LossyTransport`].
+//!   [`transport::UdpTransport`], [`transport::LossyTransport`], and seeded
+//!   [`transport::ChannelSimTransport`] (Gilbert-Elliott + ResiGLC 3-state Markov presets).
 //! - [`core`] (`hermes-core`): Dynamic [`core::SemanticPacket`] binary envelope, LZ4 compression,
 //!   `FP16`/`QINT8`/prefix-truncation codecs, pure-Rust GF(2⁸) Prefix UEP-FEC, AoIS freshness
-//!   scheduling & semantic gating, encrypted cross-layer link telemetry, and the black-box
-//!   multi-peer [`core::HermesPort`] runtime.
+//!   scheduling & semantic gating, encrypted cross-layer link telemetry, Ed25519-signed LAN peer
+//!   discovery ([`core::LanDiscovery`]), and the black-box multi-peer [`core::HermesPort`] runtime.
 //!
 //! # Quick Start
 //!

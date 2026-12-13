@@ -56,6 +56,9 @@ pub use cipher::{
     NONCE_LEN, TAG_LEN, WIRE_HEADER_LEN,
 };
 pub use error::{GuardError, GuardResult};
-pub use handshake::{HandshakeSession, SessionKeys, SignedHandshakeMessage, HANDSHAKE_MSG_LEN};
+pub use handshake::{
+    AlignmentPolicy, AlignmentStatus, HandshakeSession, SemanticProfile, SessionKeys,
+    SignedHandshakeMessage, HANDSHAKE_EXT_MSG_LEN, HANDSHAKE_MSG_LEN, SEMANTIC_PROFILE_LEN,
+};
 pub use identity::{NodeIdentity, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
 pub use replay::ReplayFilter;
