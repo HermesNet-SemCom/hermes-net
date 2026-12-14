@@ -1,8 +1,9 @@
 //! Pre-encryption outbound request scheduler backing [`super::driver::PortDriver`].
 //!
-//! Decouples queue policy (`Fifo` vs. `FreshnessLatestPerTask`) from cryptographic sealing and
-//! network I/O so stale state updates can be overwritten **before** `send_seq` allocation,
-//! avoiding both wasted AEAD CPU and false sequence-number loss gaps on the receiver.
+//! Decouples queue policy (`Fifo` vs. `FreshnessLatestPerTask`) and multi-level priority
+//! scheduling from cryptographic sealing and network I/O so stale state updates can be
+//! overwritten **before** `send_seq` allocation, avoiding both wasted AEAD CPU and false
+//! sequence-number loss gaps on the receiver.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -17,19 +18,25 @@ pub(super) struct EnqueueOutcome {
     pub(super) superseded_stale: bool,
 }
 
+struct FreshnessEntry {
+    req: OutboundRequest,
+    /// Monotonic insertion sequence preserving FIFO tie-breaking within equal priority levels.
+    insert_seq: u64,
+}
+
 /// Bounded pre-encryption scheduler managing both pre-handshake waiting requests and
 /// writer-backpressure staging queues.
 pub(super) struct OutboundScheduler {
     policy: OutboundQueuePolicy,
     max_capacity: usize,
+    next_insert_seq: u64,
     /// Requests waiting for their target peer(s) to finish initial forward-secret handshake.
     pending_handshake: VecDeque<OutboundRequest>,
     /// High-priority `FLAG_CRITICAL_CONTROL` requests waiting for writer capacity (strict FIFO).
     ready_critical: VecDeque<OutboundRequest>,
-    /// Insertion-order ring of `(SendTarget, task_id)` keys awaiting freshness-first dispatch.
-    ready_freshness_order: VecDeque<(SendTarget, u32)>,
-    /// Latest non-critical payload per `(SendTarget, task_id)` under `FreshnessLatestPerTask`.
-    ready_freshness_latest: HashMap<(SendTarget, u32), OutboundRequest>,
+    /// Latest non-critical payload per `(SendTarget, task_id)` under `FreshnessLatestPerTask`,
+    /// dequeued in descending `priority` order with FIFO tie-breaking.
+    ready_freshness_latest: HashMap<(SendTarget, u32), FreshnessEntry>,
     /// Legacy FIFO staging queue used under `OutboundQueuePolicy::Fifo`.
     ready_fifo: VecDeque<OutboundRequest>,
 }
@@ -39,9 +46,9 @@ impl OutboundScheduler {
         Self {
             policy,
             max_capacity: max_capacity.max(16),
+            next_insert_seq: 0,
             pending_handshake: VecDeque::new(),
             ready_critical: VecDeque::new(),
-            ready_freshness_order: VecDeque::new(),
             ready_freshness_latest: HashMap::new(),
             ready_fifo: VecDeque::new(),
         }
@@ -50,7 +57,7 @@ impl OutboundScheduler {
     #[inline]
     pub(super) fn has_ready(&self) -> bool {
         !self.ready_critical.is_empty()
-            || !self.ready_freshness_order.is_empty()
+            || !self.ready_freshness_latest.is_empty()
             || !self.ready_fifo.is_empty()
     }
 
@@ -128,12 +135,37 @@ impl OutboundScheduler {
                     }
                 } else {
                     let key = (req.target, req.task_id);
-                    if self.ready_freshness_latest.insert(key, req).is_some() {
+                    if let Some(existing) = self.ready_freshness_latest.get_mut(&key) {
+                        existing.req = req;
                         EnqueueOutcome {
                             superseded_stale: true,
                         }
                     } else {
-                        self.ready_freshness_order.push_back(key);
+                        if self.ready_freshness_latest.len() >= self.max_capacity {
+                            let victim = self
+                                .ready_freshness_latest
+                                .iter()
+                                .min_by(|(_, a), (_, b)| {
+                                    a.req
+                                        .priority
+                                        .cmp(&b.req.priority)
+                                        .then_with(|| a.insert_seq.cmp(&b.insert_seq))
+                                })
+                                .map(|(k, e)| (*k, e.req.priority));
+                            if let Some((victim_key, victim_prio)) = victim {
+                                if victim_prio > req.priority {
+                                    // Preserve higher-priority queued entries under saturation.
+                                    return EnqueueOutcome {
+                                        superseded_stale: false,
+                                    };
+                                }
+                                self.ready_freshness_latest.remove(&victim_key);
+                            }
+                        }
+                        let insert_seq = self.next_insert_seq;
+                        self.next_insert_seq = self.next_insert_seq.wrapping_add(1);
+                        self.ready_freshness_latest
+                            .insert(key, FreshnessEntry { req, insert_seq });
                         EnqueueOutcome {
                             superseded_stale: false,
                         }
@@ -143,15 +175,28 @@ impl OutboundScheduler {
         }
     }
 
-    /// Pops the highest-priority ready request: critical control frames always preempt
-    /// non-critical state streams.
+    /// Pops the highest-priority ready request:
+    /// 1. `FLAG_CRITICAL_CONTROL` frames always preempt in strict FIFO order.
+    /// 2. Under `FreshnessLatestPerTask`, non-critical frames dequeue in descending `priority`
+    ///    order with FIFO tie-breaking within equal priority levels.
+    /// 3. Under `Fifo`, frames dequeue in strict FIFO order.
     pub(super) fn pop_ready(&mut self) -> Option<OutboundRequest> {
         if let Some(crit) = self.ready_critical.pop_front() {
             return Some(crit);
         }
-        while let Some(key) = self.ready_freshness_order.pop_front() {
-            if let Some(req) = self.ready_freshness_latest.remove(&key) {
-                return Some(req);
+        if !self.ready_freshness_latest.is_empty() {
+            let best_key = self
+                .ready_freshness_latest
+                .iter()
+                .max_by(|(_, a), (_, b)| {
+                    a.req
+                        .priority
+                        .cmp(&b.req.priority)
+                        .then_with(|| b.insert_seq.cmp(&a.insert_seq))
+                })
+                .map(|(k, _)| *k);
+            if let Some(key) = best_key {
+                return self.ready_freshness_latest.remove(&key).map(|e| e.req);
             }
         }
         self.ready_fifo.pop_front()
@@ -162,12 +207,20 @@ impl OutboundScheduler {
 mod tests {
     use super::*;
     use crate::packet::SemanticPayload;
+    use crate::port::DEFAULT_SEND_PRIORITY;
 
-    fn token_req(target: SendTarget, task_id: u32, critical: bool, val: u32) -> OutboundRequest {
+    fn token_req(
+        target: SendTarget,
+        task_id: u32,
+        critical: bool,
+        priority: u8,
+        val: u32,
+    ) -> OutboundRequest {
         OutboundRequest {
             target,
             task_id,
             flags: if critical { FLAG_CRITICAL_CONTROL } else { 0 },
+            priority,
             payload: SemanticPayload::DiscreteTokens(vec![val]),
         }
     }
@@ -176,17 +229,51 @@ mod tests {
     fn freshness_scheduler_preempts_with_critical_and_overwrites_stale_per_task() {
         let mut sched = OutboundScheduler::new(OutboundQueuePolicy::FreshnessLatestPerTask, 16);
 
-        assert!(!sched.push_ready(token_req(SendTarget::Broadcast, 10, false, 1)).superseded_stale);
-        assert!(sched.push_ready(token_req(SendTarget::Broadcast, 10, false, 2)).superseded_stale);
-        assert!(!sched.push_ready(token_req(SendTarget::Broadcast, 20, false, 100)).superseded_stale);
-        assert!(!sched.push_ready(token_req(SendTarget::Broadcast, 10, true, 999)).superseded_stale);
+        assert!(
+            !sched
+                .push_ready(token_req(
+                    SendTarget::Broadcast,
+                    10,
+                    false,
+                    DEFAULT_SEND_PRIORITY,
+                    1
+                ))
+                .superseded_stale
+        );
+        assert!(
+            sched
+                .push_ready(token_req(
+                    SendTarget::Broadcast,
+                    10,
+                    false,
+                    DEFAULT_SEND_PRIORITY,
+                    2
+                ))
+                .superseded_stale
+        );
+        assert!(
+            !sched
+                .push_ready(token_req(
+                    SendTarget::Broadcast,
+                    20,
+                    false,
+                    DEFAULT_SEND_PRIORITY,
+                    100
+                ))
+                .superseded_stale
+        );
+        assert!(
+            !sched
+                .push_ready(token_req(SendTarget::Broadcast, 10, true, 0, 999))
+                .superseded_stale
+        );
         assert_eq!(sched.ready_backlog(), 3);
 
-        // Critical frame preempts all non-critical state streams.
+        // Critical frame preempts all non-critical state streams regardless of numeric priority.
         let p0 = sched.pop_ready().unwrap();
         assert_eq!(p0.payload, SemanticPayload::DiscreteTokens(vec![999]));
 
-        // Task 10 delivers only its freshest value (2, overwriting 1).
+        // Task 10 delivers only its freshest value (2, overwriting 1) and wins FIFO tie-break over task 20.
         let p1 = sched.pop_ready().unwrap();
         assert_eq!(p1.payload, SemanticPayload::DiscreteTokens(vec![2]));
 
@@ -197,13 +284,84 @@ mod tests {
     }
 
     #[test]
+    fn freshness_scheduler_orders_by_descending_priority_with_fifo_tie_break() {
+        let mut sched = OutboundScheduler::new(OutboundQueuePolicy::FreshnessLatestPerTask, 16);
+
+        // Enqueue low (50), medium A (128), high (220), medium B (128), and critical (even with prio 1)
+        sched.push_ready(token_req(SendTarget::Broadcast, 1, false, 50, 1));
+        sched.push_ready(token_req(SendTarget::Broadcast, 2, false, 128, 2));
+        sched.push_ready(token_req(SendTarget::Broadcast, 3, false, 220, 3));
+        sched.push_ready(token_req(SendTarget::Broadcast, 4, false, 128, 4));
+        sched.push_ready(token_req(SendTarget::Broadcast, 5, true, 1, 5));
+
+        // Update task 1 in-place with fresher payload at still-low priority 50
+        assert!(
+            sched
+                .push_ready(token_req(SendTarget::Broadcast, 1, false, 50, 11))
+                .superseded_stale
+        );
+
+        let order: Vec<u32> = std::iter::from_fn(|| sched.pop_ready())
+            .map(|r| match r.payload {
+                SemanticPayload::DiscreteTokens(v) => v[0],
+                _ => unreachable!(),
+            })
+            .collect();
+        // Expected: critical (5) -> high (3) -> medium A FIFO (2) -> medium B FIFO (4) -> low freshest (11)
+        assert_eq!(order, vec![5, 3, 2, 4, 11]);
+    }
+
+    #[test]
+    fn freshness_scheduler_enforces_max_capacity_evicting_lowest_priority_oldest() {
+        let mut sched = OutboundScheduler::new(OutboundQueuePolicy::FreshnessLatestPerTask, 16);
+
+        // Fill capacity (16 distinct tasks): tasks 0..4 at priority 50, tasks 4..16 at priority 200.
+        for tid in 0..4u32 {
+            sched.push_ready(token_req(SendTarget::Broadcast, tid, false, 50, tid));
+        }
+        for tid in 4..16u32 {
+            sched.push_ready(token_req(SendTarget::Broadcast, tid, false, 200, tid));
+        }
+        assert_eq!(sched.ready_backlog(), 16);
+
+        // Inserting a 17th task at priority 128 must keep backlog capped at 16 and evict oldest low (tid=0).
+        sched.push_ready(token_req(SendTarget::Broadcast, 100, false, 128, 100));
+        assert_eq!(sched.ready_backlog(), 16);
+
+        // Inserting a lower-priority task (prio 10) while minimum in queue is 50 must NOT evict higher-priority entries.
+        sched.push_ready(token_req(SendTarget::Broadcast, 200, false, 10, 200));
+        assert_eq!(sched.ready_backlog(), 16);
+
+        let drained: Vec<u32> = std::iter::from_fn(|| sched.pop_ready())
+            .map(|r| r.task_id)
+            .collect();
+        assert_eq!(drained.len(), 16);
+        assert!(!drained.contains(&0), "oldest lowest-priority task 0 should have been evicted");
+        assert!(!drained.contains(&200), "sub-floor priority 10 task must not evict priority 50/200 tasks");
+        assert!(drained.contains(&100), "priority 128 task must be admitted");
+        assert!(drained.contains(&1), "newer priority 50 task 1 must remain");
+    }
+
+    #[test]
     fn selective_pending_drain_keeps_unready_peer_unicasts() {
         let mut sched = OutboundScheduler::new(OutboundQueuePolicy::Fifo, 16);
         let peer_a = [0xAA; 32];
         let peer_b = [0xBB; 32];
 
-        sched.push_pending_handshake(token_req(SendTarget::Peer(peer_a), 1, false, 1));
-        sched.push_pending_handshake(token_req(SendTarget::Peer(peer_b), 1, false, 2));
+        sched.push_pending_handshake(token_req(
+            SendTarget::Peer(peer_a),
+            1,
+            false,
+            DEFAULT_SEND_PRIORITY,
+            1,
+        ));
+        sched.push_pending_handshake(token_req(
+            SendTarget::Peer(peer_b),
+            1,
+            false,
+            DEFAULT_SEND_PRIORITY,
+            2,
+        ));
 
         let ready_a = sched.drain_deliverable_pending(|t| *t == SendTarget::Peer(peer_a));
         assert_eq!(ready_a.len(), 1);

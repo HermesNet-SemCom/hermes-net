@@ -156,6 +156,33 @@ impl SemanticGate {
         self.virtual_queue_bytes
     }
 
+    /// Alias returning the current Lyapunov virtual queue depth in bytes.
+    #[inline]
+    pub fn virtual_queue_depth(&self) -> f64 {
+        self.virtual_queue_bytes
+    }
+
+    /// Updates the long-term average bandwidth budget (bytes/sec) at runtime without resetting
+    /// cosine drift history or Lyapunov virtual queue continuity.
+    pub fn set_budget_bytes_per_sec(&mut self, budget_bytes_per_sec: f64) {
+        self.config.budget_bytes_per_sec = budget_bytes_per_sec.max(1.0);
+    }
+
+    /// Updates the minimum AoIS urgency threshold at runtime without resetting gate state.
+    pub fn set_min_aois_threshold(&mut self, min_aois_threshold: f32) {
+        self.config.min_aois_threshold = min_aois_threshold.clamp(0.0, 2.0);
+    }
+
+    /// Updates the exponential time-aging factor `b >= 0` at runtime without resetting gate state.
+    pub fn set_aging_rate(&mut self, aging_rate: f32) {
+        self.config.aging_rate = aging_rate.max(0.0);
+    }
+
+    /// Updates the Lyapunov drift-plus-penalty weight `V > 0` at runtime without resetting gate state.
+    pub fn set_lyapunov_v(&mut self, lyapunov_v: f64) {
+        self.config.lyapunov_v = lyapunov_v.max(1e-6);
+    }
+
     /// Resets gate history and drains the virtual queue back to zero.
     pub fn reset(&mut self) {
         self.last_sent = None;
@@ -307,5 +334,36 @@ mod tests {
         // After 5 seconds of idle drain, virtual queue returns to 0.
         let idle = gate.evaluate_at(&[1.0, 0.0, 0.0, 0.0], 512, t0 + Duration::from_secs(6));
         assert!(idle.virtual_queue_bytes <= 512.0 + 1e-6);
+    }
+
+    #[test]
+    fn runtime_mutators_adjust_policy_without_resetting_state() {
+        let t0 = Instant::now();
+        let cfg = SemanticGateConfig::with_budget(1_000.0)
+            .with_min_aois_threshold(0.05)
+            .with_aging_rate(1.0)
+            .with_lyapunov_v(0.5);
+        let mut gate = SemanticGate::new(cfg);
+
+        // First send populates last_sent and virtual queue (1000 bytes).
+        let d0 = gate.evaluate_at(&[1.0, 0.0, 0.0, 0.0], 1_000, t0);
+        assert!(d0.should_send);
+        assert!((gate.virtual_queue_depth() - 1_000.0).abs() < 1e-6);
+
+        // Mutate parameters at runtime: queue depth & last_sent history MUST remain intact.
+        gate.set_budget_bytes_per_sec(100_000.0);
+        gate.set_min_aois_threshold(0.20);
+        gate.set_aging_rate(2.0);
+        gate.set_lyapunov_v(1.5);
+        assert_eq!(gate.config().budget_bytes_per_sec, 100_000.0);
+        assert_eq!(gate.config().min_aois_threshold, 0.20);
+        assert_eq!(gate.config().aging_rate, 2.0);
+        assert_eq!(gate.config().lyapunov_v, 1.5);
+        assert!((gate.virtual_queue_depth() - 1_000.0).abs() < 1e-6);
+
+        // Identical vector is still suppressed (proving last_sent was NOT reset).
+        let d1 = gate.evaluate_at(&[1.0, 0.0, 0.0, 0.0], 500, t0 + Duration::from_millis(1));
+        assert!(!d1.should_send);
+        assert!(d1.cosine_similarity > 0.999);
     }
 }

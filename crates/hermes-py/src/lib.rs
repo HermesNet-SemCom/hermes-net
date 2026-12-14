@@ -9,17 +9,19 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use hermes_core::{
-    AlignmentPolicy, AlignmentStatus, DeliveryPolicy, FecConfig, HermesError, HermesPort,
-    HermesPortConfig, HermesSender, LanDiscovery, LanDiscoveryConfig, OutboundQueuePolicy,
-    SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions, DEFAULT_DISCOVERY_PORT,
-    DEFAULT_MAX_FRAGMENT_PAYLOAD,
+    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryPolicy, FecConfig, HermesError,
+    HermesPort, HermesPortConfig, HermesSender, LanDiscovery, LanDiscoveryConfig,
+    OutboundQueuePolicy, RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile,
+    SendOptions, DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
 };
 use hermes_guard::NodeIdentity;
 use hermes_transport::UdpTransport;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use tokio::sync::mpsc;
 
 use crate::conversion::{payload_to_py, py_tensor_to_f32_vec, py_tensor_to_latent};
 
@@ -131,6 +133,18 @@ fn profile_to_py_dict<'py>(
     }
 }
 
+fn parse_routing_policy(policy: &str, include_legacy_peers: bool) -> PyResult<RoutingPolicy> {
+    match policy {
+        "broadcast" | "broadcast_all" => Ok(RoutingPolicy::BroadcastAll),
+        "subscription" | "subscription_aware" => Ok(RoutingPolicy::SubscriptionAware {
+            include_legacy_peers,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "unknown routing_policy '{other}' (expected 'broadcast' or 'subscription')"
+        ))),
+    }
+}
+
 /// Computes a deterministic 32-byte SHA-256 `kb_hash` from arbitrary codebook or checkpoint bytes.
 #[pyfunction]
 pub fn compute_kb_hash<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
@@ -148,6 +162,7 @@ pub struct PyHermesPort {
     semantic_profile: Mutex<Option<SemanticProfile>>,
     sender: HermesSender,
     receiver: Arc<tokio::sync::Mutex<HermesPort>>,
+    control_receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<ControlMessage>>>,
 }
 
 #[pymethods]
@@ -173,7 +188,10 @@ impl PyHermesPort {
         codebook_version=0,
         ontology_id=0,
         feature_dim=0,
-        alignment_policy="warn"
+        alignment_policy="warn",
+        routing_policy="broadcast",
+        skip_misaligned_broadcast=false,
+        peer_timeout_ms=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -195,10 +213,14 @@ impl PyHermesPort {
         ontology_id: u32,
         feature_dim: u16,
         alignment_policy: &str,
+        routing_policy: &str,
+        skip_misaligned_broadcast: bool,
+        peer_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
         let policy_enum = parse_alignment_policy(alignment_policy)?;
+        let routing_enum = parse_routing_policy(routing_policy, true)?;
         let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
 
         let mut config = HermesPortConfig::new(task_id)
@@ -212,7 +234,10 @@ impl PyHermesPort {
             })
             .with_telemetry_interval(telemetry_interval_ms.map(Duration::from_millis))
             .with_semantic_profile(profile)
-            .with_alignment_policy(policy_enum);
+            .with_alignment_policy(policy_enum)
+            .with_routing_policy(routing_enum)
+            .with_skip_misaligned_broadcast(skip_misaligned_broadcast)
+            .with_peer_timeout(peer_timeout_ms.map(Duration::from_millis));
 
         if let Some(prefix_ratio) = fec_prefix_ratio {
             config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
@@ -235,7 +260,7 @@ impl PyHermesPort {
         };
         config = config.with_delivery_policy(policy);
 
-        let port = rt
+        let mut port = rt
             .block_on(async {
                 let transport = UdpTransport::bind(listen_addr)
                     .await
@@ -244,6 +269,9 @@ impl PyHermesPort {
             })
             .map_err(map_hermes_err)?;
         let sender = port.sender();
+        let control_rx = port
+            .take_control_rx()
+            .ok_or_else(|| PyRuntimeError::new_err("missing control receiver"))?;
 
         Ok(Self {
             node_name: node_name.to_string(),
@@ -253,6 +281,7 @@ impl PyHermesPort {
             semantic_profile: Mutex::new(profile),
             sender,
             receiver: Arc::new(tokio::sync::Mutex::new(port)),
+            control_receiver: Arc::new(tokio::sync::Mutex::new(control_rx)),
         })
     }
 
@@ -426,6 +455,112 @@ impl PyHermesPort {
         })
     }
 
+    /// Sends an AEAD-encrypted opaque control-plane frame (`FLAG_CONTROL_PLANE`) to a specific
+    /// peer (`peer_node_id`) or broadcasts it to all authenticated peers when `peer_node_id` is `None`.
+    #[pyo3(signature = (channel_id, payload, peer_node_id=None))]
+    pub fn send_control_frame(
+        &self,
+        py: Python<'_>,
+        channel_id: u16,
+        payload: &[u8],
+        peer_node_id: Option<Vec<u8>>,
+    ) -> PyResult<()> {
+        let rt = shared_runtime()?;
+        let target = match peer_node_id {
+            Some(bytes) => Some(parse_node_id(&bytes)?),
+            None => None,
+        };
+        let payload_bytes = Bytes::copy_from_slice(payload);
+        let sender = self.sender.clone();
+        py.allow_threads(|| {
+            rt.block_on(async move {
+                match target {
+                    Some(node_id) => {
+                        sender
+                            .send_control_frame(node_id, channel_id, payload_bytes)
+                            .await
+                    }
+                    None => sender.broadcast_control_frame(channel_id, payload_bytes).await,
+                }
+            })
+        })
+        .map_err(map_hermes_err)
+    }
+
+    /// Receives the next authenticated opaque control-plane frame (`FLAG_CONTROL_PLANE`),
+    /// releasing the GIL while waiting.
+    #[pyo3(signature = (timeout_ms=None))]
+    pub fn recv_control_frame<'py>(
+        &self,
+        py: Python<'py>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rt = shared_runtime()?;
+        let ctrl_rx = Arc::clone(&self.control_receiver);
+        let msg = py
+            .allow_threads(|| {
+                rt.block_on(async move {
+                    let mut guard = ctrl_rx.lock().await;
+                    match timeout_ms {
+                        Some(ms) => match tokio::time::timeout(
+                            Duration::from_millis(ms),
+                            guard.recv(),
+                        )
+                        .await
+                        {
+                            Ok(Some(m)) => Ok(m),
+                            Ok(None) => Err(HermesError::ChannelClosed),
+                            Err(_) => Err(HermesError::Timeout),
+                        },
+                        None => guard.recv().await.ok_or(HermesError::ChannelClosed),
+                    }
+                })
+            })
+            .map_err(map_hermes_err)?;
+
+        let d = PyDict::new_bound(py);
+        d.set_item("source_node", PyBytes::new_bound(py, &msg.source_node))?;
+        d.set_item("channel_id", msg.channel_id)?;
+        d.set_item("timestamp_ms", msg.timestamp_ms)?;
+        d.set_item("payload", PyBytes::new_bound(py, &msg.payload))?;
+        Ok(d)
+    }
+
+    /// Dynamically updates Prefix UEP-FEC parameters at runtime (`prefix_ratio=None` disables FEC).
+    #[pyo3(signature = (prefix_ratio=None, parity_ratio=0.5))]
+    pub fn set_fec_config(
+        &self,
+        py: Python<'_>,
+        prefix_ratio: Option<f32>,
+        parity_ratio: f32,
+    ) -> PyResult<()> {
+        let rt = shared_runtime()?;
+        let cfg = prefix_ratio.map(|p| FecConfig::new(p, parity_ratio));
+        let sender = self.sender.clone();
+        py.allow_threads(|| rt.block_on(sender.set_fec_config(cfg)))
+            .map_err(map_hermes_err)
+    }
+
+    /// Dynamically updates the broadcast routing policy (`"broadcast"` or `"subscription"`).
+    #[pyo3(signature = (policy, include_legacy_peers=true))]
+    pub fn set_routing_policy(
+        &self,
+        py: Python<'_>,
+        policy: &str,
+        include_legacy_peers: bool,
+    ) -> PyResult<()> {
+        let rt = shared_runtime()?;
+        let routing = parse_routing_policy(policy, include_legacy_peers)?;
+        let sender = self.sender.clone();
+        py.allow_threads(|| rt.block_on(sender.set_routing_policy(routing)))
+            .map_err(map_hermes_err)
+    }
+
+    /// Returns a lock-free snapshot of the current pre-encryption outbound scheduler backlog.
+    pub fn queue_backlog(&self) -> usize {
+        self.sender.queue_backlog()
+    }
+
     /// Returns a list of dicts describing currently connected authenticated peers.
     pub fn peers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let items = self.sender.peers();
@@ -435,11 +570,13 @@ impl PyHermesPort {
             d.set_item("node_id", info.node_id.to_vec())?;
             d.set_item("peer_addr", info.peer_addr)?;
             d.set_item("established_at_ms", info.established_at_ms)?;
+            d.set_item("last_seen_ms", info.last_seen_ms)?;
             d.set_item("alignment", alignment_status_str(info.alignment))?;
             d.set_item(
                 "semantic_profile",
                 profile_to_py_dict(py, info.semantic_profile)?,
             )?;
+            d.set_item("subscribed_tasks", info.subscribed_tasks)?;
             list.append(d)?;
         }
         Ok(list)
@@ -481,7 +618,8 @@ impl PyHermesPort {
         critical=false,
         peer_node_id=None,
         prefix_ratio=None,
-        auto_adapt=false
+        auto_adapt=false,
+        priority=DEFAULT_SEND_PRIORITY
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn send_tensor(
@@ -495,6 +633,7 @@ impl PyHermesPort {
         peer_node_id: Option<Vec<u8>>,
         prefix_ratio: Option<f32>,
         auto_adapt: bool,
+        priority: u8,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
         let target_node = match peer_node_id {
@@ -531,6 +670,7 @@ impl PyHermesPort {
             task_id,
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
+            priority,
         };
         let sender = self.sender.clone();
         py.allow_threads(|| {
@@ -553,7 +693,15 @@ impl PyHermesPort {
     }
 
     /// Sends a discrete semantic token sequence (`list[int]`) over the AEAD-encrypted link.
-    #[pyo3(signature = (tokens, task_id=None, compress=None, critical=false, peer_node_id=None))]
+    #[pyo3(signature = (
+        tokens,
+        task_id=None,
+        compress=None,
+        critical=false,
+        peer_node_id=None,
+        priority=DEFAULT_SEND_PRIORITY
+    ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn send_tokens(
         &self,
         py: Python<'_>,
@@ -562,12 +710,14 @@ impl PyHermesPort {
         compress: Option<bool>,
         critical: bool,
         peer_node_id: Option<Vec<u8>>,
+        priority: u8,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
         let options = SendOptions {
             task_id,
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
+            priority,
         };
         let target_node = match peer_node_id {
             Some(bytes) => Some(parse_node_id(&bytes)?),
@@ -579,6 +729,50 @@ impl PyHermesPort {
                 match target_node {
                     Some(node_id) => sender.send_tokens_to(node_id, tokens, options).await,
                     None => sender.send_tokens_with_options(tokens, options).await,
+                }
+            })
+        })
+        .map_err(map_hermes_err)
+    }
+
+    /// Sends raw binary bytes over the AEAD-encrypted link with optional task routing and priority.
+    #[pyo3(signature = (
+        data,
+        task_id=None,
+        compress=None,
+        critical=false,
+        peer_node_id=None,
+        priority=DEFAULT_SEND_PRIORITY
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_raw(
+        &self,
+        py: Python<'_>,
+        data: &[u8],
+        task_id: Option<u32>,
+        compress: Option<bool>,
+        critical: bool,
+        peer_node_id: Option<Vec<u8>>,
+        priority: u8,
+    ) -> PyResult<()> {
+        let rt = shared_runtime()?;
+        let options = SendOptions {
+            task_id,
+            compress: compress.unwrap_or(self.compress_by_default),
+            critical,
+            priority,
+        };
+        let target_node = match peer_node_id {
+            Some(bytes) => Some(parse_node_id(&bytes)?),
+            None => None,
+        };
+        let raw = Bytes::copy_from_slice(data);
+        let sender = self.sender.clone();
+        py.allow_threads(|| {
+            rt.block_on(async move {
+                match target_node {
+                    Some(node_id) => sender.send_raw_to(node_id, raw, options).await,
+                    None => sender.send_raw_with_options(raw, options).await,
                 }
             })
         })
@@ -660,6 +854,14 @@ impl PyHermesPort {
         dict.set_item("packets_superseded_stale", snap.packets_superseded_stale)?;
         dict.set_item("fec_fragments_recovered", snap.fec_fragments_recovered)?;
         dict.set_item("active_peers", snap.active_peers)?;
+        dict.set_item("data_bytes_sent", snap.data_bytes_sent)?;
+        dict.set_item("data_bytes_recv", snap.data_bytes_recv)?;
+        dict.set_item("control_bytes_sent", snap.control_bytes_sent)?;
+        dict.set_item("control_bytes_recv", snap.control_bytes_recv)?;
+        dict.set_item("control_frames_sent", snap.control_frames_sent)?;
+        dict.set_item("control_frames_recv", snap.control_frames_recv)?;
+        dict.set_item("peers_evicted_timeout", snap.peers_evicted_timeout)?;
+        dict.set_item("packets_skipped_routing", snap.packets_skipped_routing)?;
         Ok(dict)
     }
 }
@@ -721,6 +923,51 @@ impl PySemanticGate {
         d.set_item("cosine_similarity", decision.cosine_similarity)?;
         d.set_item("virtual_queue_bytes", decision.virtual_queue_bytes)?;
         Ok(d)
+    }
+
+    /// Updates the long-term bandwidth budget (bytes/sec) at runtime without resetting state.
+    pub fn set_budget_bytes_per_sec(&self, budget: f64) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .set_budget_bytes_per_sec(budget);
+        Ok(())
+    }
+
+    /// Updates the minimum AoIS urgency threshold at runtime without resetting state.
+    pub fn set_min_aois_threshold(&self, threshold: f32) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .set_min_aois_threshold(threshold);
+        Ok(())
+    }
+
+    /// Updates the exponential time-aging factor `b >= 0` at runtime without resetting state.
+    pub fn set_aging_rate(&self, rate: f32) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .set_aging_rate(rate);
+        Ok(())
+    }
+
+    /// Updates the Lyapunov drift-plus-penalty weight `V > 0` at runtime without resetting state.
+    pub fn set_lyapunov_v(&self, v: f64) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .set_lyapunov_v(v);
+        Ok(())
+    }
+
+    /// Returns the current Lyapunov virtual queue depth in bytes.
+    pub fn virtual_queue_depth(&self) -> PyResult<f64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .virtual_queue_depth())
     }
 
     /// Resets the gate's last-sent latent vector and drains its Lyapunov virtual queue.

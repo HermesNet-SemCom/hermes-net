@@ -11,7 +11,7 @@
 //!   `WireBatch` data lane, preserving compile-time [`GuardedPacket<Encrypted>`] typestate.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,18 +28,20 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use crate::aois::OutboundQueuePolicy;
+use crate::control::{ControlFrame, ControlMessage, MAX_SUBSCRIBED_TASKS};
 use crate::error::HermesResult;
 use crate::fec::{generate_prefix_fec_shards, FecConfig};
 use crate::fragment::{
     split_payload_into_fragments, DeliveryPolicy, ReassembledPacket, ReassemblyBuffer,
 };
 use crate::packet::{
-    PacketHeader, SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_FEC_PARITY,
-    FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY, PACKET_HEADER_SIZE,
+    PacketHeader, SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_CONTROL_PLANE,
+    FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY, PACKET_HEADER_SIZE,
 };
 use crate::port::scheduler::OutboundScheduler;
 use crate::port::{
-    HermesPortConfig, HermesPortStats, OutboundRequest, PeerInfo, RuntimeCommand, SendTarget,
+    HermesPortConfig, HermesPortStats, OutboundRequest, PeerViewSlot, RoutingPolicy,
+    RuntimeCommand, SendTarget,
 };
 use crate::telemetry::{LinkMetrics, PeerTelemetryTracker, TelemetryFrame};
 use crate::HermesError;
@@ -62,6 +64,8 @@ enum WireFrame {
         peer_addr: String,
         packet: GuardedPacket<Encrypted>,
         count_message: bool,
+        is_control: bool,
+        count_control_frame: bool,
     },
     SignedHandshake {
         peer_addr: String,
@@ -80,8 +84,12 @@ struct PeerSession {
     peer_ephemeral_pubkey: [u8; 32],
     peer_handshake_timestamp_ms: u64,
     established_at_ms: u64,
+    last_seen_ms: Arc<AtomicU64>,
+    last_reply_sent_at: Instant,
     semantic_profile: Option<SemanticProfile>,
     alignment: AlignmentStatus,
+    /// Synchronized semantic task subscriptions advertised by this peer (`None` = legacy peer).
+    subscribed_tasks: Option<HashSet<u32>>,
     cached_reply_handshake: Bytes,
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
@@ -117,7 +125,40 @@ impl PeerSession {
             peer_addr: self.peer_addr.clone(),
             packet,
             count_message: false,
+            is_control: true,
+            count_control_frame: false,
         })
+    }
+
+    /// Encrypts an encoded [`ControlFrame`] body under `FLAG_CONTROL_PLANE`.
+    fn seal_control_plane_body(
+        &mut self,
+        my_node_id: [u8; 32],
+        task_id: u32,
+        now: u64,
+        encoded_body: Bytes,
+    ) -> Option<WireFrame> {
+        let seq = self.next_send_seq()?;
+        let hdr = PacketHeader::new(FLAG_CONTROL_PLANE, task_id, seq, now, my_node_id);
+        let plain = GuardedPacket::new(hdr.to_bytes().to_vec(), encoded_body);
+        let packet = plain.encrypt(&self.send_cipher, seq).ok()?;
+        Some(WireFrame::EncryptedData {
+            peer_addr: self.peer_addr.clone(),
+            packet,
+            count_message: false,
+            is_control: true,
+            count_control_frame: true,
+        })
+    }
+
+    fn sorted_subscribed_tasks(&self) -> Vec<u32> {
+        let mut list: Vec<u32> = self
+            .subscribed_tasks
+            .as_ref()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        list.sort_unstable();
+        list
     }
 }
 
@@ -164,15 +205,16 @@ enum PreparedPayload {
 }
 
 /// Compile-time Typestate boundary: only [`GuardedPacket<Encrypted>`] can be emitted as data
-/// frames onto the physical [`Transport`].
+/// or encrypted control frames onto the physical [`Transport`].
 async fn transmit_encrypted<T: Transport>(
     transport: &T,
     peer_addr: &str,
     encrypted: GuardedPacket<Encrypted>,
-) -> HermesResult<()> {
+) -> HermesResult<usize> {
     let wire = encrypted.to_wire_bytes()?;
+    let wire_len = wire.len();
     transport.send_packet(peer_addr, wire).await?;
-    Ok(())
+    Ok(wire_len)
 }
 
 async fn emit_wire_frame<T: Transport>(
@@ -185,16 +227,38 @@ async fn emit_wire_frame<T: Transport>(
             peer_addr,
             packet,
             count_message,
-        } => {
-            if let Err(err) = transmit_encrypted(transport, &peer_addr, packet).await {
+            is_control,
+            count_control_frame,
+        } => match transmit_encrypted(transport, &peer_addr, packet).await {
+            Err(err) => {
                 warn!(peer = %peer_addr, %err, "failed sending encrypted packet");
-            } else if count_message {
-                stats.packets_sent.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            Ok(wire_len) => {
+                if is_control {
+                    stats
+                        .control_bytes_sent
+                        .fetch_add(wire_len as u64, Ordering::Relaxed);
+                    if count_control_frame {
+                        stats.control_frames_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    stats
+                        .data_bytes_sent
+                        .fetch_add(wire_len as u64, Ordering::Relaxed);
+                    if count_message {
+                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        },
         WireFrame::SignedHandshake { peer_addr, frame } => {
+            let wire_len = frame.len() as u64;
             if let Err(err) = transport.send_packet(&peer_addr, frame).await {
                 trace!(peer = %peer_addr, %err, "handshake wire send failed");
+            } else {
+                stats
+                    .control_bytes_sent
+                    .fetch_add(wire_len, Ordering::Relaxed);
             }
         }
     }
@@ -257,8 +321,9 @@ pub(super) struct PortDriver<T: Transport> {
     scheduler: OutboundScheduler,
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     inbound_tx: mpsc::Sender<SemanticPacket>,
+    control_tx: mpsc::Sender<ControlMessage>,
     ready_count_tx: watch::Sender<usize>,
-    peer_list: Arc<RwLock<Vec<PeerInfo>>>,
+    peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
     link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
     stats: Arc<HermesPortStats>,
 }
@@ -271,8 +336,9 @@ impl<T: Transport> PortDriver<T> {
         config: HermesPortConfig,
         cmd_rx: mpsc::Receiver<RuntimeCommand>,
         inbound_tx: mpsc::Sender<SemanticPacket>,
+        control_tx: mpsc::Sender<ControlMessage>,
         ready_count_tx: watch::Sender<usize>,
-        peer_list: Arc<RwLock<Vec<PeerInfo>>>,
+        peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
         link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
         stats: Arc<HermesPortStats>,
     ) -> Self {
@@ -283,7 +349,7 @@ impl<T: Transport> PortDriver<T> {
         subscribed_tasks.extend(config.extra_task_ids.iter().copied());
 
         let transport = Arc::new(transport);
-        let (ctrl_wire_tx, ctrl_wire_rx) = mpsc::channel(128);
+        let (ctrl_wire_tx, ctrl_wire_rx) = mpsc::channel(256);
         let data_writer_capacity = match config.queue_policy {
             OutboundQueuePolicy::Fifo => config.channel_capacity.max(256),
             OutboundQueuePolicy::FreshnessLatestPerTask => 2,
@@ -310,6 +376,7 @@ impl<T: Transport> PortDriver<T> {
             scheduler,
             cmd_rx,
             inbound_tx,
+            control_tx,
             ready_count_tx,
             peer_list,
             link_metrics,
@@ -341,6 +408,40 @@ impl<T: Transport> PortDriver<T> {
         );
         telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Heartbeat interval: explicit, or auto-derived when peer_timeout is enabled and
+        // telemetry is disabled or slower than half the timeout window (avoiding false eviction).
+        let effective_heartbeat = self.config.heartbeat_interval.or_else(|| {
+            let timeout = self.config.peer_timeout?;
+            let telemetry_too_slow = match self.config.telemetry_interval {
+                None => true,
+                Some(tel) => tel >= timeout / 2,
+            };
+            telemetry_too_slow
+                .then(|| (timeout / 3).clamp(Duration::from_millis(15), Duration::from_secs(5)))
+        });
+        let heartbeat_enabled = effective_heartbeat.is_some();
+        let heartbeat_dur = effective_heartbeat
+            .unwrap_or(Duration::from_secs(60))
+            .max(Duration::from_millis(15));
+        let mut heartbeat_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat_dur,
+            heartbeat_dur,
+        );
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Liveness sweep interval when peer_timeout is enabled.
+        let liveness_enabled = self.config.peer_timeout.is_some();
+        let liveness_dur = self
+            .config
+            .peer_timeout
+            .map(|t| (t / 4).clamp(Duration::from_millis(15), Duration::from_secs(1)))
+            .unwrap_or(Duration::from_secs(60));
+        let mut liveness_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + liveness_dur,
+            liveness_dur,
+        );
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             let has_pending_dials = !self.pending_dials.is_empty();
             let has_inflight_fragments =
@@ -349,7 +450,7 @@ impl<T: Transport> PortDriver<T> {
             let has_active_peers = !self.peers.is_empty();
 
             // Fair (non-biased) select ensures a sustained inbound UDP flood cannot starve
-            // outbound commands, writer backpressure relief, reassembly timers, or telemetry.
+            // outbound commands, writer backpressure relief, reassembly timers, telemetry, or liveness.
             tokio::select! {
                 recv_res = self.transport.recv_packet() => {
                     match recv_res {
@@ -368,6 +469,7 @@ impl<T: Transport> PortDriver<T> {
 
                 Ok(permit) = self.data_wire_tx.clone().reserve_owned(), if has_ready_scheduled => {
                     if let Some(req) = self.scheduler.pop_ready() {
+                        self.sync_backlog();
                         self.send_with_permit(&req, permit);
                     }
                 }
@@ -387,6 +489,14 @@ impl<T: Transport> PortDriver<T> {
 
                 _ = telemetry_tick.tick(), if telemetry_enabled && has_active_peers => {
                     self.send_telemetry_probes();
+                }
+
+                _ = heartbeat_tick.tick(), if heartbeat_enabled && has_active_peers => {
+                    self.send_peer_heartbeats();
+                }
+
+                _ = liveness_tick.tick(), if liveness_enabled && has_active_peers => {
+                    self.sweep_expired_peers();
                 }
             }
         }
@@ -454,13 +564,30 @@ impl<T: Transport> PortDriver<T> {
                 }
             }
             RuntimeCommand::SubscribeTask(tid) => {
-                self.subscribed_tasks.insert(tid);
+                if self.subscribed_tasks.insert(tid) {
+                    self.broadcast_subscription_sync();
+                }
             }
             RuntimeCommand::UnsubscribeTask(tid) => {
-                self.subscribed_tasks.remove(&tid);
+                if self.subscribed_tasks.remove(&tid) {
+                    self.broadcast_subscription_sync();
+                }
             }
             RuntimeCommand::UpdateSemanticProfile(profile) => {
                 self.handle_update_semantic_profile(profile);
+            }
+            RuntimeCommand::SendControl {
+                target,
+                channel_id,
+                payload,
+            } => {
+                self.send_opaque_control(target, channel_id, payload);
+            }
+            RuntimeCommand::SetFecConfig(fec_cfg) => {
+                self.config.fec_config = fec_cfg;
+            }
+            RuntimeCommand::SetRoutingPolicy(policy) => {
+                self.config.routing_policy = policy;
             }
             RuntimeCommand::Send(req) => self.dispatch_outbound(req),
         }
@@ -486,8 +613,11 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
-        // Telemetry control frames are authenticated per-peer and bypass task_id filtering.
-        if !header.is_telemetry() && !self.subscribed_tasks.contains(&header.task_id) {
+        // Telemetry and encrypted control-plane frames are authenticated per-peer and bypass task_id filtering.
+        if !header.is_telemetry()
+            && !header.is_control_plane()
+            && !self.subscribed_tasks.contains(&header.task_id)
+        {
             self.stats
                 .packets_dropped_malformed
                 .fetch_add(1, Ordering::Relaxed);
@@ -555,6 +685,10 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
+        self.stats
+            .control_bytes_recv
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+
         let alignment = AlignmentStatus::evaluate(
             self.config.semantic_profile.as_ref(),
             signed_msg.semantic_profile.as_ref(),
@@ -581,6 +715,7 @@ impl<T: Transport> PortDriver<T> {
 
         if let Some(active) = self.peers.get_mut(&header.source_node) {
             if active.peer_ephemeral_pubkey == signed_msg.ephemeral_pubkey {
+                active.last_seen_ms.store(now, Ordering::Relaxed);
                 let changed = active.peer_addr != src_addr
                     || active.semantic_profile != signed_msg.semantic_profile
                     || active.alignment != alignment;
@@ -591,15 +726,22 @@ impl<T: Transport> PortDriver<T> {
                 }
                 // If we have an active hot re-handshake pending for this peer, do NOT cancel it
                 // on a delayed duplicate of the peer's previous handshake; re-send our new dial.
-                let reply_frame = self
-                    .pending_dials
-                    .get(src_addr)
-                    .map(|p| p.cached_frame.clone())
-                    .unwrap_or_else(|| active.cached_reply_handshake.clone());
-                let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
-                    peer_addr: src_addr.to_string(),
-                    frame: reply_frame,
-                });
+                if let Some(pending) = self.pending_dials.get(src_addr) {
+                    let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
+                        peer_addr: src_addr.to_string(),
+                        frame: pending.cached_frame.clone(),
+                    });
+                } else if signed_msg.is_initiator
+                    && active.last_reply_sent_at.elapsed() >= self.config.handshake_retry_interval
+                {
+                    // Only reply to initiator retry requests (never ping-pong on responses),
+                    // rate-limited by handshake_retry_interval for UDP loss recovery.
+                    active.last_reply_sent_at = Instant::now();
+                    let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
+                        peer_addr: src_addr.to_string(),
+                        frame: active.cached_reply_handshake.clone(),
+                    });
+                }
                 if changed {
                     self.sync_peer_view();
                 }
@@ -615,14 +757,18 @@ impl<T: Transport> PortDriver<T> {
             }
         }
 
-        let hs = self.pending_dials.remove(src_addr).unwrap_or_else(|| {
-            PendingHandshake::create(
-                &self.config.identity,
-                header.task_id,
+        let (hs, had_pending_dial) = match self.pending_dials.remove(src_addr) {
+            Some(pending) => (pending, true),
+            None => (
+                PendingHandshake::create(
+                    &self.config.identity,
+                    header.task_id,
+                    false,
+                    self.config.semantic_profile,
+                ),
                 false,
-                self.config.semantic_profile,
-            )
-        });
+            ),
+        };
         let reply_frame = hs.cached_frame.clone();
 
         // Deterministic antisymmetric initiator/responder tie-break prevents concurrent dial deadlocks.
@@ -640,10 +786,20 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
-        let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
-            peer_addr: src_addr.to_string(),
-            frame: reply_frame.clone(),
-        });
+        // Always reply when responding to an initiator dial (`!had_pending_dial`) or concurrent
+        // dual-dial (`signed_msg.is_initiator`); skip redundant echo when receiving a response
+        // (`!signed_msg.is_initiator`) to our own pending dial to avoid handshake ping-pong.
+        if !had_pending_dial || signed_msg.is_initiator {
+            let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
+                peer_addr: src_addr.to_string(),
+                frame: reply_frame.clone(),
+            });
+        }
+
+        let prev_subscribed = self
+            .peers
+            .get(&header.source_node)
+            .and_then(|p| p.subscribed_tasks.clone());
 
         let session = PeerSession {
             peer_addr: src_addr.to_string(),
@@ -651,8 +807,11 @@ impl<T: Transport> PortDriver<T> {
             peer_ephemeral_pubkey: signed_msg.ephemeral_pubkey,
             peer_handshake_timestamp_ms: header.timestamp_ms,
             established_at_ms: now,
+            last_seen_ms: Arc::new(AtomicU64::new(now)),
+            last_reply_sent_at: Instant::now(),
             semantic_profile: signed_msg.semantic_profile,
             alignment,
+            subscribed_tasks: prev_subscribed,
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
@@ -669,6 +828,7 @@ impl<T: Transport> PortDriver<T> {
             .fetch_add(1, Ordering::Relaxed);
         self.sync_peer_view();
         self.sync_link_metrics();
+        self.send_subscription_sync_to(header.source_node);
         debug!(
             src_addr,
             is_initiator,
@@ -688,6 +848,7 @@ impl<T: Transport> PortDriver<T> {
             return;
         };
 
+        let wire_len = raw.len() as u64;
         let now = now_ms();
         let (verified_header, body) = match SemanticPacket::open_body_from_wire(
             raw,
@@ -718,18 +879,84 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
-        // Observe authenticated sequence number across all encrypted peer frames.
+        // Refresh peer liveness atomically and observe authenticated sequence across all frames.
+        peer.last_seen_ms.store(now, Ordering::Relaxed);
         peer.telemetry
             .record_inbound_seq(verified_header.sequence_id);
 
-        if verified_header.is_telemetry() {
+        if verified_header.is_control_plane() {
+            self.stats
+                .control_bytes_recv
+                .fetch_add(wire_len, Ordering::Relaxed);
+            self.handle_inbound_control_plane(src_addr, &verified_header, body);
+        } else if verified_header.is_telemetry() {
+            self.stats
+                .control_bytes_recv
+                .fetch_add(wire_len, Ordering::Relaxed);
             self.handle_inbound_telemetry(src_addr, header.source_node, &body, now);
         } else if verified_header.is_fec_parity() {
+            self.stats
+                .data_bytes_recv
+                .fetch_add(wire_len, Ordering::Relaxed);
             self.handle_inbound_fec_parity(src_addr, &verified_header, body);
         } else if verified_header.is_fragmented() {
+            self.stats
+                .data_bytes_recv
+                .fetch_add(wire_len, Ordering::Relaxed);
             self.handle_inbound_fragment(src_addr, &verified_header, body);
         } else {
+            self.stats
+                .data_bytes_recv
+                .fetch_add(wire_len, Ordering::Relaxed);
             self.handle_inbound_single_payload(src_addr, verified_header, body);
+        }
+    }
+
+    fn handle_inbound_control_plane(
+        &mut self,
+        src_addr: &str,
+        verified_header: &PacketHeader,
+        body: Bytes,
+    ) {
+        let frame = match ControlFrame::decode(body) {
+            Ok(f) => f,
+            Err(err) => {
+                self.stats
+                    .packets_dropped_malformed
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(src_addr, %err, "dropped malformed control-plane frame");
+                return;
+            }
+        };
+
+        self.stats
+            .control_frames_recv
+            .fetch_add(1, Ordering::Relaxed);
+
+        match frame {
+            ControlFrame::SubscriptionSync { task_ids } => {
+                if let Some(peer) = self.peers.get_mut(&verified_header.source_node) {
+                    peer.subscribed_tasks = Some(task_ids.into_iter().collect());
+                    self.sync_peer_view();
+                }
+            }
+            ControlFrame::PeerHeartbeat { .. } => {
+                // `last_seen_ms` was already updated upon AEAD verification above.
+            }
+            ControlFrame::OpaqueControl {
+                channel_id,
+                payload,
+            } => {
+                let msg = ControlMessage {
+                    source_node: verified_header.source_node,
+                    channel_id,
+                    timestamp_ms: verified_header.timestamp_ms,
+                    payload,
+                };
+                if self.control_tx.try_send(msg).is_err() {
+                    warn!("HermesPort control channel full or closed; dropping opaque control message");
+                }
+            }
         }
     }
 
@@ -883,6 +1110,125 @@ impl<T: Transport> PortDriver<T> {
         self.sync_link_metrics();
     }
 
+    fn encode_local_subscription_sync(&self) -> Option<Bytes> {
+        let mut task_ids: Vec<u32> = self.subscribed_tasks.iter().copied().collect();
+        task_ids.sort_unstable();
+        if task_ids.len() > MAX_SUBSCRIBED_TASKS {
+            task_ids.truncate(MAX_SUBSCRIBED_TASKS);
+        }
+        ControlFrame::SubscriptionSync { task_ids }.encode().ok()
+    }
+
+    fn send_subscription_sync_to(&mut self, peer_node_id: [u8; 32]) {
+        let Some(encoded) = self.encode_local_subscription_sync() else {
+            return;
+        };
+        let ts = now_ms();
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        if let Some(peer) = self.peers.get_mut(&peer_node_id) {
+            if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded) {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn broadcast_subscription_sync(&mut self) {
+        if self.peers.is_empty() {
+            return;
+        }
+        let Some(encoded) = self.encode_local_subscription_sync() else {
+            return;
+        };
+        let ts = now_ms();
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        for peer in self.peers.values_mut() {
+            if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn send_peer_heartbeats(&mut self) {
+        let ts = now_ms();
+        let Ok(encoded) = ControlFrame::PeerHeartbeat { sent_at_ms: ts }.encode() else {
+            return;
+        };
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        for peer in self.peers.values_mut() {
+            if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn send_opaque_control(&mut self, target: SendTarget, channel_id: u16, payload: Bytes) {
+        let encoded = match (ControlFrame::OpaqueControl {
+            channel_id,
+            payload,
+        })
+        .encode()
+        {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(%err, "failed encoding OpaqueControl frame");
+                return;
+            }
+        };
+        let ts = now_ms();
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        match target {
+            SendTarget::Peer(node_id) => {
+                if let Some(peer) = self.peers.get_mut(&node_id) {
+                    if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded) {
+                        let _ = self.ctrl_wire_tx.try_send(wire);
+                    }
+                }
+            }
+            SendTarget::Broadcast => {
+                for peer in self.peers.values_mut() {
+                    if let Some(wire) =
+                        peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone())
+                    {
+                        let _ = self.ctrl_wire_tx.try_send(wire);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sweep_expired_peers(&mut self) {
+        let Some(timeout) = self.config.peer_timeout else {
+            return;
+        };
+        let timeout_ms = timeout.as_millis() as u64;
+        let now = now_ms();
+        let before = self.peers.len();
+        self.peers.retain(|_, peer| {
+            let last = peer.last_seen_ms.load(Ordering::Relaxed);
+            now.saturating_sub(last) <= timeout_ms
+        });
+        let evicted = before.saturating_sub(self.peers.len());
+        if evicted > 0 {
+            self.stats
+                .peers_evicted_timeout
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+            self.sync_peer_view();
+            self.sync_link_metrics();
+            debug!(evicted, remaining = self.peers.len(), "evicted timed-out peers");
+        }
+    }
+
+    #[inline]
+    fn sync_backlog(&self) {
+        self.stats
+            .queue_backlog
+            .store(self.scheduler.ready_backlog(), Ordering::Relaxed);
+    }
+
     fn can_deliver(&self, target: &SendTarget) -> bool {
         match target {
             SendTarget::Broadcast => !self.peers.is_empty(),
@@ -928,6 +1274,7 @@ impl<T: Transport> PortDriver<T> {
                 .packets_superseded_stale
                 .fetch_add(1, Ordering::Relaxed);
         }
+        self.sync_backlog();
     }
 
     /// Encodes and optionally LZ4-compresses the payload ONCE before sealing per peer.
@@ -978,6 +1325,32 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn send_with_permit(&mut self, req: &OutboundRequest, permit: mpsc::OwnedPermit<WireBatch>) {
+        let routing_policy = self.config.routing_policy;
+        let skip_misaligned = self.config.skip_misaligned_broadcast;
+
+        // Short-circuit BEFORE payload serialization / LZ4 compression if no peer is eligible.
+        match req.target {
+            SendTarget::Peer(target_id) => {
+                if !self.peers.contains_key(&target_id) {
+                    return;
+                }
+            }
+            SendTarget::Broadcast => {
+                if self.peers.is_empty() {
+                    return;
+                }
+                let any_eligible = self.peers.values().any(|peer| {
+                    should_route_broadcast(peer, req.task_id, routing_policy, skip_misaligned)
+                });
+                if !any_eligible {
+                    self.stats
+                        .packets_skipped_routing
+                        .fetch_add(self.peers.len() as u64, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+
         let Some(prepared) = self.prepare_outbound(req) else {
             return;
         };
@@ -1013,7 +1386,12 @@ impl<T: Transport> PortDriver<T> {
             }
             SendTarget::Broadcast => {
                 let mut frames = Vec::with_capacity(self.peers.len());
+                let mut skipped = 0u64;
                 for peer in self.peers.values_mut() {
+                    if !should_route_broadcast(peer, req.task_id, routing_policy, skip_misaligned) {
+                        skipped += 1;
+                        continue;
+                    }
                     if let Some(peer_batch) = build_peer_wire_batch(
                         my_node_id,
                         max_frag,
@@ -1029,6 +1407,11 @@ impl<T: Transport> PortDriver<T> {
                         }
                     }
                 }
+                if skipped > 0 {
+                    self.stats
+                        .packets_skipped_routing
+                        .fetch_add(skipped, Ordering::Relaxed);
+                }
                 (!frames.is_empty()).then_some(WireBatch::Many(frames))
             }
         };
@@ -1039,15 +1422,17 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn sync_peer_view(&self) {
-        let snapshot: Vec<PeerInfo> = self
+        let snapshot: Vec<PeerViewSlot> = self
             .peers
             .values()
-            .map(|p| PeerInfo {
+            .map(|p| PeerViewSlot {
                 node_id: p.peer_node_id,
                 peer_addr: p.peer_addr.clone(),
                 established_at_ms: p.established_at_ms,
+                last_seen_ms: Arc::clone(&p.last_seen_ms),
                 semantic_profile: p.semantic_profile,
                 alignment: p.alignment,
+                subscribed_tasks: p.sorted_subscribed_tasks(),
             })
             .collect();
         let count = snapshot.len();
@@ -1073,6 +1458,27 @@ impl<T: Transport> PortDriver<T> {
     }
 }
 
+#[inline]
+fn should_route_broadcast(
+    peer: &PeerSession,
+    task_id: u32,
+    routing_policy: RoutingPolicy,
+    skip_misaligned: bool,
+) -> bool {
+    if skip_misaligned && !peer.alignment.is_aligned() {
+        return false;
+    }
+    match routing_policy {
+        RoutingPolicy::BroadcastAll => true,
+        RoutingPolicy::SubscriptionAware {
+            include_legacy_peers,
+        } => match &peer.subscribed_tasks {
+            Some(tasks) => tasks.contains(&task_id),
+            None => include_legacy_peers,
+        },
+    }
+}
+
 fn build_peer_wire_batch(
     my_node_id: [u8; 32],
     max_fragment_payload: usize,
@@ -1095,6 +1501,8 @@ fn build_peer_wire_batch(
                     peer_addr: peer.peer_addr.clone(),
                     packet: encrypted,
                     count_message: true,
+                    is_control: false,
+                    count_control_frame: false,
                 })),
                 Err(err) => {
                     warn!(%err, "failed encrypting SemanticPacket");
@@ -1141,6 +1549,8 @@ fn build_peer_wire_batch(
                         peer_addr: peer.peer_addr.clone(),
                         packet: encrypted,
                         count_message: idx == last_idx,
+                        is_control: false,
+                        count_control_frame: false,
                     }),
                     Err(err) => {
                         warn!(%err, "failed encrypting fragment");
@@ -1162,6 +1572,8 @@ fn build_peer_wire_batch(
                         peer_addr: peer.peer_addr.clone(),
                         packet: encrypted,
                         count_message: false,
+                        is_control: false,
+                        count_control_frame: false,
                     }),
                     Err(err) => {
                         warn!(%err, "failed encrypting FEC parity shard");

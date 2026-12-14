@@ -16,6 +16,9 @@ Curated, paper-by-paper deep reading notes tracking frontier research in **Seman
 | 06 | **MetaCom**: Meta Codebook Learning for Robust V2X Semantic Communications | *IEEE Communications Letters* (2026) | [2611.15359](https://arxiv.org/abs/2611.15359) | Dynamic Codebook Evolution & V2X Feature Manifold Drift | [06-metacom-2611.15359.md](06-metacom-2611.15359.md) |
 | 07 | **ResiGLC**: Loss-Resilient Semantic Communication over Packet-Loss Networks at Extreme-Low Bandwidth | *IEEE Trans. Mobile Computing* (2026) | [2608.19590](https://arxiv.org/abs/2608.19590) | 3-State Markov Burst Packet-Loss Channels & Loss-Resilient Latents | [07-resiglc-2608.19590.md](07-resiglc-2608.19590.md) |
 | 08 | **Semantic Channel Theory**: Deductive Compression and Structural Fidelity for Multi-Agent Communication | arXiv (2026) | [2604.16471](https://arxiv.org/abs/2604.16471) | Multi-Agent KB Heterogeneity & Broadcast Semantic Bottlenecks | [08-semantic-channel-theory-2604.16471.md](08-semantic-channel-theory-2604.16471.md) |
+| 09 | **SPAT**: A Semantic Port-Aware Adaptive-Rate Transmission Protocol for Semantic Communication | arXiv (2026) | [2605.00897](https://arxiv.org/abs/2605.00897) | Semantic Transport Benchmarking (TCP/UDP/SITP) & Tail-Latency CDF | [09-spat-2605.00897.md](09-spat-2605.00897.md) |
+| 10 | **ComVLA**: Communication-Aware Split Inference for VLA Models in 6G-Connected Robotics | *IEEE GLOBECOM* (2026) | [2609.07838](https://arxiv.org/abs/2609.07838) | Embodied Robotics Split Inference, Token Pruning & INT8 Quantization | [10-comvla-2609.07838.md](10-comvla-2609.07838.md) |
+| 11 | **ISC3**: Integrated Sensing, Computing, Communication, and Control for Time-Sequence-Based Semantic Communications | arXiv / *IEEE TCOM* sub. (2025) | [2505.03127](https://arxiv.org/abs/2505.03127) | MARL Wireless Control, Event-Triggered Duty Cycle & Rx State Continuity | [11-isc3-2505.03127.md](11-isc3-2505.03127.md) |
 
 ## Note Structure Convention
 

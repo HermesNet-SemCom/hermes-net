@@ -25,6 +25,8 @@ pub const FLAG_FRAGMENTED: u8 = 1 << 3;
 pub const FLAG_FEC_PARITY: u8 = 1 << 4;
 /// Control flag bit 5: AEAD-encrypted cross-layer link telemetry probe/echo frame.
 pub const FLAG_TELEMETRY: u8 = 1 << 5;
+/// Control flag bit 6: AEAD-encrypted control-plane multiplexing frame (`ControlFrame`).
+pub const FLAG_CONTROL_PLANE: u8 = 1 << 6;
 
 /// Tensor data type: 32-bit IEEE 754 floating point (`FP32`).
 pub const DTYPE_FP32: u8 = 0;
@@ -55,7 +57,7 @@ pub struct PacketHeader {
     /// Wire protocol version (`1`).
     pub version: u8,
     /// Control bitmask (`FLAG_COMPRESSED`, `FLAG_CRITICAL_CONTROL`, `FLAG_HANDSHAKE`,
-    /// `FLAG_FRAGMENTED`, `FLAG_FEC_PARITY`, `FLAG_TELEMETRY`).
+    /// `FLAG_FRAGMENTED`, `FLAG_FEC_PARITY`, `FLAG_TELEMETRY`, `FLAG_CONTROL_PLANE`).
     pub flags: u8,
     /// Semantic task domain identifier used for routing and Pub/Sub filtering.
     pub task_id: u32,
@@ -168,6 +170,12 @@ impl PacketHeader {
     #[inline]
     pub fn is_telemetry(&self) -> bool {
         (self.flags & FLAG_TELEMETRY) != 0
+    }
+
+    /// Returns `true` if the encrypted control-plane multiplexing flag (bit 6) is set.
+    #[inline]
+    pub fn is_control_plane(&self) -> bool {
+        (self.flags & FLAG_CONTROL_PLANE) != 0
     }
 }
 

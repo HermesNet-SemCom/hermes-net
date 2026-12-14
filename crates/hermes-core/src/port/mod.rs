@@ -14,7 +14,7 @@
 mod driver;
 mod scheduler;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::aois::OutboundQueuePolicy;
+use crate::control::{ControlMessage, MAX_OPAQUE_CONTROL_PAYLOAD};
 use crate::error::{HermesError, HermesResult};
 use crate::fec::FecConfig;
 use crate::fragment::{DeliveryPolicy, DEFAULT_MAX_FRAGMENT_PAYLOAD};
@@ -33,6 +34,25 @@ use crate::packet::{
 };
 use crate::port::driver::PortDriver;
 use crate::telemetry::{compute_link_advice, LinkAdvice, LinkMetrics};
+
+/// Default numeric scheduling priority assigned to [`SendOptions`] (`128` = neutral midpoint).
+pub const DEFAULT_SEND_PRIORITY: u8 = 128;
+
+/// Broadcast routing policy governing which authenticated peers receive outbound broadcast packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RoutingPolicy {
+    /// Broadcasts to all currently authenticated peers (default; 100% compatible with `v0.1`–`v0.4`).
+    #[default]
+    BroadcastAll,
+    /// Only replicates and encrypts broadcast messages for peers whose synchronized
+    /// `subscribed_tasks` set contains the message's `task_id`.
+    SubscriptionAware {
+        /// If `true`, legacy `v0.1`–`v0.4` peers that have never sent a `SubscriptionSync` frame
+        /// continue receiving broadcasts; if `false`, only explicitly subscribed peers receive them.
+        include_legacy_peers: bool,
+    },
+}
 
 /// Public descriptor of an authenticated peer currently connected to a [`HermesPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +64,47 @@ pub struct PeerInfo {
     pub peer_addr: String,
     /// UNIX timestamp in milliseconds when the current forward-secret session was established.
     pub established_at_ms: u64,
+    /// UNIX timestamp in milliseconds of the most recent cryptographically authenticated frame
+    /// received from this peer (handshake, data, fragment, FEC parity, telemetry, or control).
+    pub last_seen_ms: u64,
     /// Authenticated semantic knowledge-base / codebook profile advertised by this peer (`None` for legacy peers).
     pub semantic_profile: Option<SemanticProfile>,
     /// Semantic alignment status between this port and the remote peer.
     pub alignment: AlignmentStatus,
+    /// Sorted list of semantic `task_id`s advertised by this peer via `SubscriptionSync`
+    /// (empty for legacy `v0.1`–`v0.4` peers that have not synced subscriptions).
+    pub subscribed_tasks: Vec<u32>,
 }
 
-/// Per-message transmission options controlling compression, criticality, and task routing.
-#[derive(Debug, Clone, Copy, Default)]
+/// Internal lock-free peer view slot enabling zero-contention atomic `last_seen_ms` updates on
+/// the hot inbound packet path while `HermesSender::peers()` always reads live timestamps.
+#[derive(Clone)]
+pub(super) struct PeerViewSlot {
+    pub(super) node_id: [u8; 32],
+    pub(super) peer_addr: String,
+    pub(super) established_at_ms: u64,
+    pub(super) last_seen_ms: Arc<AtomicU64>,
+    pub(super) semantic_profile: Option<SemanticProfile>,
+    pub(super) alignment: AlignmentStatus,
+    pub(super) subscribed_tasks: Vec<u32>,
+}
+
+impl PeerViewSlot {
+    fn to_peer_info(&self) -> PeerInfo {
+        PeerInfo {
+            node_id: self.node_id,
+            peer_addr: self.peer_addr.clone(),
+            established_at_ms: self.established_at_ms,
+            last_seen_ms: self.last_seen_ms.load(Ordering::Relaxed),
+            semantic_profile: self.semantic_profile,
+            alignment: self.alignment,
+            subscribed_tasks: self.subscribed_tasks.clone(),
+        }
+    }
+}
+
+/// Per-message transmission options controlling compression, criticality, priority, and task routing.
+#[derive(Debug, Clone, Copy)]
 pub struct SendOptions {
     /// Override target semantic task domain (defaults to the port's primary `task_id`).
     pub task_id: Option<u32>,
@@ -59,10 +112,24 @@ pub struct SendOptions {
     pub compress: bool,
     /// Mark as critical control frame (`FLAG_CRITICAL_CONTROL`, disables partial delivery & staleness eviction).
     pub critical: bool,
+    /// Multi-level scheduling priority (`0..=255`, higher dequeues first under
+    /// `OutboundQueuePolicy::FreshnessLatestPerTask`; default [`DEFAULT_SEND_PRIORITY`] = `128`).
+    pub priority: u8,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        Self {
+            task_id: None,
+            compress: false,
+            critical: false,
+            priority: DEFAULT_SEND_PRIORITY,
+        }
+    }
 }
 
 impl SendOptions {
-    /// Creates default [`SendOptions`].
+    /// Creates default [`SendOptions`] (`priority = 128`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -82,6 +149,12 @@ impl SendOptions {
     /// Marks this message as a critical control frame.
     pub fn with_critical(mut self, critical: bool) -> Self {
         self.critical = critical;
+        self
+    }
+
+    /// Sets the numeric scheduling priority (`0..=255`, higher value = higher priority).
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
         self
     }
 }
@@ -119,6 +192,18 @@ pub struct HermesPortConfig {
     pub semantic_profile: Option<SemanticProfile>,
     /// Handshake gate policy governing version drift, ontology mismatch, and legacy peers.
     pub alignment_policy: AlignmentPolicy,
+    /// Optional peer inactivity timeout after which silent sessions are automatically evicted
+    /// (default `None` to preserve `v0.1`–`v0.4` behavior).
+    pub peer_timeout: Option<Duration>,
+    /// Optional interval for authenticated `ControlFrame::PeerHeartbeat` keepalives (default `None`;
+    /// auto-derived when `peer_timeout` is `Some` and `telemetry_interval` is `None` or
+    /// `>= peer_timeout / 2`).
+    pub heartbeat_interval: Option<Duration>,
+    /// Broadcast routing policy (`BroadcastAll` default vs. `SubscriptionAware`).
+    pub routing_policy: RoutingPolicy,
+    /// When `true`, broadcast sends skip peers whose `AlignmentStatus` is not `Aligned`
+    /// (default `false`; explicit unicasts always honor caller intent).
+    pub skip_misaligned_broadcast: bool,
 }
 
 impl HermesPortConfig {
@@ -140,6 +225,10 @@ impl HermesPortConfig {
             telemetry_interval: Some(Duration::from_millis(250)),
             semantic_profile: None,
             alignment_policy: AlignmentPolicy::default(),
+            peer_timeout: None,
+            heartbeat_interval: None,
+            routing_policy: RoutingPolicy::default(),
+            skip_misaligned_broadcast: false,
         }
     }
 
@@ -224,6 +313,30 @@ impl HermesPortConfig {
         self.alignment_policy = policy;
         self
     }
+
+    /// Configures an inactivity timeout after which silent peers are automatically evicted.
+    pub fn with_peer_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.peer_timeout = timeout;
+        self
+    }
+
+    /// Configures the authenticated `PeerHeartbeat` keepalive transmission interval.
+    pub fn with_heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Configures the broadcast [`RoutingPolicy`] (`BroadcastAll` vs. `SubscriptionAware`).
+    pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
+        self.routing_policy = policy;
+        self
+    }
+
+    /// Enables or disables skipping non-`Aligned` peers during broadcast replication.
+    pub fn with_skip_misaligned_broadcast(mut self, skip: bool) -> Self {
+        self.skip_misaligned_broadcast = skip;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -240,6 +353,15 @@ pub(super) struct HermesPortStats {
     pub(super) packets_superseded_stale: AtomicU64,
     pub(super) fec_fragments_recovered: AtomicU64,
     pub(super) active_peers: AtomicU64,
+    pub(super) data_bytes_sent: AtomicU64,
+    pub(super) data_bytes_recv: AtomicU64,
+    pub(super) control_bytes_sent: AtomicU64,
+    pub(super) control_bytes_recv: AtomicU64,
+    pub(super) control_frames_sent: AtomicU64,
+    pub(super) control_frames_recv: AtomicU64,
+    pub(super) peers_evicted_timeout: AtomicU64,
+    pub(super) packets_skipped_routing: AtomicU64,
+    pub(super) queue_backlog: AtomicUsize,
 }
 
 /// Immutable snapshot of [`HermesPort`] runtime and security telemetry.
@@ -268,6 +390,22 @@ pub struct HermesPortStatsSnapshot {
     pub fec_fragments_recovered: u64,
     /// Number of currently established authenticated peer sessions.
     pub active_peers: u64,
+    /// Total encrypted wire bytes transmitted for data payloads, fragments, and FEC parity shards.
+    pub data_bytes_sent: u64,
+    /// Total authenticated wire bytes received for data payloads, fragments, and FEC parity shards.
+    pub data_bytes_recv: u64,
+    /// Total wire bytes transmitted for handshakes, `FLAG_TELEMETRY`, and `FLAG_CONTROL_PLANE` frames.
+    pub control_bytes_sent: u64,
+    /// Total authenticated wire bytes received for handshakes, `FLAG_TELEMETRY`, and `FLAG_CONTROL_PLANE` frames.
+    pub control_bytes_recv: u64,
+    /// Total encrypted `FLAG_CONTROL_PLANE` frames transmitted.
+    pub control_frames_sent: u64,
+    /// Total authenticated `FLAG_CONTROL_PLANE` frames received and decoded.
+    pub control_frames_recv: u64,
+    /// Total peer sessions evicted due to exceeding `peer_timeout`.
+    pub peers_evicted_timeout: u64,
+    /// Total per-peer broadcast replications skipped by `SubscriptionAware` or `skip_misaligned_broadcast`.
+    pub packets_skipped_routing: u64,
 }
 
 impl HermesPortStats {
@@ -284,6 +422,14 @@ impl HermesPortStats {
             packets_superseded_stale: self.packets_superseded_stale.load(Ordering::Relaxed),
             fec_fragments_recovered: self.fec_fragments_recovered.load(Ordering::Relaxed),
             active_peers: self.active_peers.load(Ordering::Relaxed),
+            data_bytes_sent: self.data_bytes_sent.load(Ordering::Relaxed),
+            data_bytes_recv: self.data_bytes_recv.load(Ordering::Relaxed),
+            control_bytes_sent: self.control_bytes_sent.load(Ordering::Relaxed),
+            control_bytes_recv: self.control_bytes_recv.load(Ordering::Relaxed),
+            control_frames_sent: self.control_frames_sent.load(Ordering::Relaxed),
+            control_frames_recv: self.control_frames_recv.load(Ordering::Relaxed),
+            peers_evicted_timeout: self.peers_evicted_timeout.load(Ordering::Relaxed),
+            packets_skipped_routing: self.packets_skipped_routing.load(Ordering::Relaxed),
         }
     }
 }
@@ -298,6 +444,7 @@ pub(super) struct OutboundRequest {
     pub(super) target: SendTarget,
     pub(super) task_id: u32,
     pub(super) flags: u8,
+    pub(super) priority: u8,
     pub(super) payload: SemanticPayload,
 }
 
@@ -308,13 +455,21 @@ pub(super) enum RuntimeCommand {
     SubscribeTask(u32),
     UnsubscribeTask(u32),
     UpdateSemanticProfile(Option<SemanticProfile>),
+    SendControl {
+        target: SendTarget,
+        channel_id: u16,
+        payload: Bytes,
+    },
+    SetFecConfig(Option<FecConfig>),
+    SetRoutingPolicy(RoutingPolicy),
 }
 
 /// Black-box semantic communication port encapsulating multi-peer handshake, AEAD pipeline,
-/// replay defense, compression, fragmentation, and transport I/O.
+/// replay defense, compression, fragmentation, control-plane multiplexing, and transport I/O.
 pub struct HermesPort {
     sender: HermesSender,
     inbound_rx: mpsc::Receiver<SemanticPacket>,
+    control_rx: Option<mpsc::Receiver<ControlMessage>>,
     driver_handle: JoinHandle<()>,
 }
 
@@ -330,7 +485,7 @@ pub struct HermesSender {
     compress_by_default: bool,
     cmd_tx: mpsc::Sender<RuntimeCommand>,
     ready_count_rx: watch::Receiver<usize>,
-    peer_list: Arc<RwLock<Vec<PeerInfo>>>,
+    peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
     link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
     stats: Arc<HermesPortStats>,
 }
@@ -400,11 +555,76 @@ impl HermesSender {
             .map_err(|_| HermesError::ChannelClosed)
     }
 
-    /// Returns a snapshot of currently established authenticated peers.
+    /// Sends an AEAD-encrypted opaque control-plane frame (`FLAG_CONTROL_PLANE`) to a specific
+    /// authenticated peer (`peer_node_id`) over the high-priority control lane.
+    pub async fn send_control_frame(
+        &self,
+        peer_node_id: [u8; 32],
+        channel_id: u16,
+        payload: Bytes,
+    ) -> HermesResult<()> {
+        if payload.len() > MAX_OPAQUE_CONTROL_PAYLOAD {
+            return Err(HermesError::MalformedPacket(format!(
+                "OpaqueControl payload {} bytes exceeds cap {MAX_OPAQUE_CONTROL_PAYLOAD}",
+                payload.len()
+            )));
+        }
+        self.cmd_tx
+            .send(RuntimeCommand::SendControl {
+                target: SendTarget::Peer(peer_node_id),
+                channel_id,
+                payload,
+            })
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Broadcasts an AEAD-encrypted opaque control-plane frame (`FLAG_CONTROL_PLANE`) to all
+    /// currently authenticated peers over the high-priority control lane.
+    pub async fn broadcast_control_frame(&self, channel_id: u16, payload: Bytes) -> HermesResult<()> {
+        if payload.len() > MAX_OPAQUE_CONTROL_PAYLOAD {
+            return Err(HermesError::MalformedPacket(format!(
+                "OpaqueControl payload {} bytes exceeds cap {MAX_OPAQUE_CONTROL_PAYLOAD}",
+                payload.len()
+            )));
+        }
+        self.cmd_tx
+            .send(RuntimeCommand::SendControl {
+                target: SendTarget::Broadcast,
+                channel_id,
+                payload,
+            })
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Dynamically updates the Prefix UEP-FEC configuration at runtime (`None` disables FEC).
+    pub async fn set_fec_config(&self, config: Option<FecConfig>) -> HermesResult<()> {
+        self.cmd_tx
+            .send(RuntimeCommand::SetFecConfig(config))
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Dynamically updates the broadcast [`RoutingPolicy`] at runtime.
+    pub async fn set_routing_policy(&self, policy: RoutingPolicy) -> HermesResult<()> {
+        self.cmd_tx
+            .send(RuntimeCommand::SetRoutingPolicy(policy))
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Lock-free atomic snapshot of the current pre-encryption outbound scheduler backlog.
+    pub fn queue_backlog(&self) -> usize {
+        self.stats.queue_backlog.load(Ordering::Relaxed)
+    }
+
+    /// Returns a snapshot of currently established authenticated peers (including live `last_seen_ms`
+    /// and synchronized `subscribed_tasks`).
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.peer_list
             .read()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.iter().map(PeerViewSlot::to_peer_info).collect())
             .unwrap_or_default()
     }
 
@@ -562,13 +782,37 @@ impl HermesSender {
 
     /// Broadcasts raw binary payload bytes to all connected peers.
     pub async fn send_raw(&self, raw: Bytes) -> HermesResult<()> {
-        self.enqueue(
-            SendTarget::Broadcast,
-            SemanticPayload::RawBytes(raw),
+        self.send_raw_with_options(
+            raw,
             SendOptions {
                 compress: self.compress_by_default,
                 ..Default::default()
             },
+        )
+        .await
+    }
+
+    /// Broadcasts raw binary payload bytes with explicit [`SendOptions`].
+    pub async fn send_raw_with_options(&self, raw: Bytes, options: SendOptions) -> HermesResult<()> {
+        self.enqueue(
+            SendTarget::Broadcast,
+            SemanticPayload::RawBytes(raw),
+            options,
+        )
+        .await
+    }
+
+    /// Unicasts raw binary payload bytes to a specific authenticated peer (`peer_node_id`).
+    pub async fn send_raw_to(
+        &self,
+        peer_node_id: [u8; 32],
+        raw: Bytes,
+        options: SendOptions,
+    ) -> HermesResult<()> {
+        self.enqueue(
+            SendTarget::Peer(peer_node_id),
+            SemanticPayload::RawBytes(raw),
+            options,
         )
         .await
     }
@@ -590,6 +834,7 @@ impl HermesSender {
             target,
             task_id: options.task_id.unwrap_or(self.task_id),
             flags,
+            priority: options.priority,
             payload,
         };
         self.cmd_tx
@@ -631,6 +876,7 @@ impl HermesPort {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
         let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
+        let (control_tx, control_rx) = mpsc::channel(capacity);
         let (ready_count_tx, ready_count_rx) = watch::channel(0usize);
         let peer_list = Arc::new(RwLock::new(Vec::new()));
         let link_metrics = Arc::new(RwLock::new(Vec::new()));
@@ -642,6 +888,7 @@ impl HermesPort {
             config,
             cmd_rx,
             inbound_tx,
+            control_tx,
             ready_count_tx,
             Arc::clone(&peer_list),
             Arc::clone(&link_metrics),
@@ -664,6 +911,7 @@ impl HermesPort {
         Ok(Self {
             sender,
             inbound_rx,
+            control_rx: Some(control_rx),
             driver_handle,
         })
     }
@@ -720,6 +968,40 @@ impl HermesPort {
         profile: Option<SemanticProfile>,
     ) -> HermesResult<()> {
         self.sender.update_semantic_profile(profile).await
+    }
+
+    /// Sends an AEAD-encrypted opaque control-plane frame to a specific peer.
+    pub async fn send_control_frame(
+        &self,
+        peer_node_id: [u8; 32],
+        channel_id: u16,
+        payload: Bytes,
+    ) -> HermesResult<()> {
+        self.sender
+            .send_control_frame(peer_node_id, channel_id, payload)
+            .await
+    }
+
+    /// Broadcasts an AEAD-encrypted opaque control-plane frame to all connected peers.
+    pub async fn broadcast_control_frame(&self, channel_id: u16, payload: Bytes) -> HermesResult<()> {
+        self.sender
+            .broadcast_control_frame(channel_id, payload)
+            .await
+    }
+
+    /// Dynamically updates Prefix UEP-FEC configuration at runtime (`None` disables FEC).
+    pub async fn set_fec_config(&self, config: Option<FecConfig>) -> HermesResult<()> {
+        self.sender.set_fec_config(config).await
+    }
+
+    /// Dynamically switches broadcast [`RoutingPolicy`] at runtime.
+    pub async fn set_routing_policy(&self, policy: RoutingPolicy) -> HermesResult<()> {
+        self.sender.set_routing_policy(policy).await
+    }
+
+    /// Returns a lock-free snapshot of the current pre-encryption outbound scheduler backlog.
+    pub fn queue_backlog(&self) -> usize {
+        self.sender.queue_backlog()
     }
 
     /// Returns currently established authenticated peers.
@@ -825,6 +1107,21 @@ impl HermesPort {
         self.sender.send_raw(raw).await
     }
 
+    /// Enqueues raw binary payload bytes with explicit [`SendOptions`].
+    pub async fn send_raw_with_options(&self, raw: Bytes, options: SendOptions) -> HermesResult<()> {
+        self.sender.send_raw_with_options(raw, options).await
+    }
+
+    /// Unicasts raw binary payload bytes to a specific authenticated peer.
+    pub async fn send_raw_to(
+        &self,
+        peer_node_id: [u8; 32],
+        raw: Bytes,
+        options: SendOptions,
+    ) -> HermesResult<()> {
+        self.sender.send_raw_to(peer_node_id, raw, options).await
+    }
+
     /// Receives the next authenticated and decrypted [`SemanticPacket`].
     pub async fn recv(&mut self) -> Option<SemanticPacket> {
         self.inbound_rx.recv().await
@@ -837,5 +1134,45 @@ impl HermesPort {
             Ok(None) => Err(HermesError::ChannelClosed),
             Err(_) => Err(HermesError::Timeout),
         }
+    }
+
+    /// Receives the next authenticated opaque [`ControlMessage`] (`FLAG_CONTROL_PLANE`).
+    ///
+    /// Returns `None` if the port closed or [`Self::take_control_rx`] was previously called.
+    pub async fn recv_control(&mut self) -> Option<ControlMessage> {
+        match &mut self.control_rx {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
+    }
+
+    /// Receives the next authenticated opaque [`ControlMessage`] within `timeout`.
+    pub async fn recv_control_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> HermesResult<ControlMessage> {
+        let Some(rx) = self.control_rx.as_mut() else {
+            return Err(HermesError::ChannelClosed);
+        };
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(msg)) => Ok(msg),
+            Ok(None) => Err(HermesError::ChannelClosed),
+            Err(_) => Err(HermesError::Timeout),
+        }
+    }
+
+    /// Non-blocking poll for the next authenticated opaque [`ControlMessage`].
+    pub fn try_recv_control(&mut self) -> Result<ControlMessage, mpsc::error::TryRecvError> {
+        match self.control_rx.as_mut() {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::error::TryRecvError::Disconnected),
+        }
+    }
+
+    /// Transfers ownership of the bounded opaque control-message receiver out of [`HermesPort`],
+    /// allowing an independent controller task to consume [`ControlMessage`]s concurrently with
+    /// data-plane [`Self::recv`] loops.
+    pub fn take_control_rx(&mut self) -> Option<mpsc::Receiver<ControlMessage>> {
+        self.control_rx.take()
     }
 }

@@ -16,11 +16,14 @@
 //!   ([`SemanticGate`]) and freshness-first outbound scheduling ([`OutboundQueuePolicy`]).
 //! - [`telemetry`]: Encrypted cross-layer link telemetry (`FLAG_TELEMETRY`) exposing EWMA RTT,
 //!   jitter, loss rate, and Semantic ABR recommendations ([`LinkMetrics`], [`LinkAdvice`]).
+//! - [`control`]: Encrypted control-plane multiplexing (`FLAG_CONTROL_PLANE`) carrying
+//!   `SubscriptionSync`, `PeerHeartbeat`, and channel-multiplexed `OpaqueControl` payloads.
 //! - [`discovery`]: Zero-dependency Ed25519-signed LAN peer discovery (`LanDiscovery`,
 //!   `DiscoveryBeacon`) over UDP multicast/unicast with automatic same-task dialing.
 //! - [`port`]: Black-box multi-peer [`HermesPort`] and cloneable [`HermesSender`] encapsulating
 //!   Ed25519+X25519 handshakes, authenticated [`SemanticProfile`] negotiation & hot re-handshake,
-//!   per-peer AEAD keys & replay windows, and task-domain Pub/Sub.
+//!   peer liveness/eviction, subscription- & alignment-aware routing, multi-level priority
+//!   scheduling, per-peer AEAD keys & replay windows, and task-domain Pub/Sub.
 //!
 //! # Example
 //!
@@ -63,6 +66,7 @@
 #![warn(missing_docs)]
 
 pub mod aois;
+pub mod control;
 pub mod discovery;
 pub mod error;
 pub mod fec;
@@ -74,6 +78,9 @@ pub mod telemetry;
 
 pub use aois::{
     cosine_similarity_f32, GateDecision, OutboundQueuePolicy, SemanticGate, SemanticGateConfig,
+};
+pub use control::{
+    ControlFrame, ControlMessage, ControlSubType, MAX_OPAQUE_CONTROL_PAYLOAD, MAX_SUBSCRIBED_TASKS,
 };
 pub use discovery::{
     DiscoveredPeer, DiscoveryBeacon, LanDiscovery, LanDiscoveryConfig, LanDiscoveryStats,
@@ -93,11 +100,12 @@ pub use fragment::{
 pub use packet::{
     PacketHeader, SemanticPacket, SemanticPayload, CURRENT_VERSION, DTYPE_FP16, DTYPE_FP16_PREFIX,
     DTYPE_FP32, DTYPE_FP32_PREFIX, DTYPE_INT8, DTYPE_QINT8_SYM, FLAG_COMPRESSED,
-    FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY,
-    HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
+    FLAG_CONTROL_PLANE, FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE,
+    FLAG_TELEMETRY, HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
 };
 pub use port::{
-    HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender, PeerInfo, SendOptions,
+    HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender, PeerInfo, RoutingPolicy,
+    SendOptions, DEFAULT_SEND_PRIORITY,
 };
 pub use quantize::{
     dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,
