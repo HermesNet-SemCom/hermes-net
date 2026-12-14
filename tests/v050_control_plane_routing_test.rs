@@ -521,15 +521,23 @@ struct DropControlPlaneBurstTransport {
     dropped_total: Arc<AtomicUsize>,
 }
 
+fn take_drop_token(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 #[async_trait]
 impl Transport for DropControlPlaneBurstTransport {
     async fn send_packet(&self, target_addr: &str, payload: Bytes) -> TransportResult<()> {
         if payload.len() >= 4
             && (payload[3] & FLAG_CONTROL_PLANE) != 0
-            && self
-                .drop_remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
+            && take_drop_token(&self.drop_remaining)
         {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
             return Ok(());
