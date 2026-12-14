@@ -1,4 +1,4 @@
-# Hermes-Net (`v0.5.0`)
+# Hermes-Net (`v0.5.1`)
 
 > **A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems (MAS) and edge intelligence.**
 
@@ -39,7 +39,7 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.5.0)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.5.1)
 ├── crates/
 │   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, SemanticProfile alignment, AEAD, ReplayFilter
 │   ├── hermes-transport/       # Async `Transport` trait, `UdpTransport`, `LossyTransport`, `ChannelSimTransport`
