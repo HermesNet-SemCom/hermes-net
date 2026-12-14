@@ -337,8 +337,23 @@ async fn signed_lan_discovery_auto_mesh_and_spoof_rejection() {
     let profile_v2 = SemanticProfile::from_codebook_bytes(b"swarm-kb-v2", 2, 1001, 128);
     disc_a.update_semantic_profile(Some(profile_v2));
     _disc_b.update_semantic_profile(Some(profile_v2));
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(disc_a.discovered_peers()[0].semantic_profile, Some(profile_v2));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if disc_a
+            .discovered_peers()
+            .first()
+            .and_then(|p| p.semantic_profile)
+            == Some(profile_v2)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "updated LanDiscovery profile did not propagate in time: {:?}",
+            disc_a.discovered_peers()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     port_b.send_tokens(vec![7, 8, 9]).await.expect("send over discovered mesh");
     let pkt = port_a.recv_timeout(Duration::from_secs(2)).await.expect("recv");

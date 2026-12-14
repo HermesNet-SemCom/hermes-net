@@ -290,12 +290,24 @@ async fn run_wire_writer<T: Transport>(
                         emit_wire_frame(transport.as_ref(), frame, &stats).await;
                     }
                     Some(WireBatch::Many(frames)) => {
-                        for frame in frames {
+                        // Cooperatively pace very large fragmented bursts (> 24 fragments, ~28 KiB)
+                        // so Linux kernel default UDP receive buffers (`rmem_default` ~ 208 KiB)
+                        // and single-threaded async runtimes can drain datagrams without drops.
+                        const FRAGMENT_BURST_PACE_INTERVAL: usize = 24;
+                        let total = frames.len();
+                        let should_pace = total > FRAGMENT_BURST_PACE_INTERVAL;
+                        for (idx, frame) in frames.into_iter().enumerate() {
                             // Interleave at most one urgent control frame per fragment (no starvation).
                             if let Ok(ctrl) = ctrl_rx.try_recv() {
                                 emit_wire_frame(transport.as_ref(), ctrl, &stats).await;
                             }
                             emit_wire_frame(transport.as_ref(), frame, &stats).await;
+                            if should_pace
+                                && (idx + 1) % FRAGMENT_BURST_PACE_INTERVAL == 0
+                                && idx + 1 < total
+                            {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
                         }
                     }
                     None => break,
