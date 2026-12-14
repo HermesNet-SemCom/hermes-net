@@ -204,6 +204,11 @@ pub struct HermesPortConfig {
     /// When `true`, broadcast sends skip peers whose `AlignmentStatus` is not `Aligned`
     /// (default `false`; explicit unicasts always honor caller intent).
     pub skip_misaligned_broadcast: bool,
+    /// Optional interval for periodic encrypted `ControlFrame::SubscriptionSync` soft-state
+    /// refreshes (default `Some(2s)`). Together with staggered post-handshake and post-mutation
+    /// convergence retries, this prevents permanent routing blackholes when initial UDP sync
+    /// frames are erased by wireless burst loss (e.g. `EP1_WLAN` / `EP3_GSM`).
+    pub subscription_sync_interval: Option<Duration>,
 }
 
 impl HermesPortConfig {
@@ -229,6 +234,7 @@ impl HermesPortConfig {
             heartbeat_interval: None,
             routing_policy: RoutingPolicy::default(),
             skip_misaligned_broadcast: false,
+            subscription_sync_interval: Some(Duration::from_secs(2)),
         }
     }
 
@@ -335,6 +341,13 @@ impl HermesPortConfig {
     /// Enables or disables skipping non-`Aligned` peers during broadcast replication.
     pub fn with_skip_misaligned_broadcast(mut self, skip: bool) -> Self {
         self.skip_misaligned_broadcast = skip;
+        self
+    }
+
+    /// Configures the periodic `ControlFrame::SubscriptionSync` anti-entropy refresh interval
+    /// (`None` disables periodic background refreshes while keeping initial convergence retries).
+    pub fn with_subscription_sync_interval(mut self, interval: Option<Duration>) -> Self {
+        self.subscription_sync_interval = interval;
         self
     }
 }

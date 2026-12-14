@@ -512,3 +512,139 @@ async fn runtime_set_fec_config_and_split_data_control_byte_counters() {
     assert!(tx.stats().data_bytes_sent >= data.len() as u64);
     assert!(rx.stats().data_bytes_recv > 0);
 }
+
+/// Transport wrapper that deterministically drops the next `drop_remaining` outbound
+/// `FLAG_CONTROL_PLANE` datagrams to simulate severe wireless burst loss erasing `SubscriptionSync`.
+struct DropControlPlaneBurstTransport {
+    inner: UdpTransport,
+    drop_remaining: Arc<AtomicUsize>,
+    dropped_total: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Transport for DropControlPlaneBurstTransport {
+    async fn send_packet(&self, target_addr: &str, payload: Bytes) -> TransportResult<()> {
+        if payload.len() >= 4
+            && (payload[3] & FLAG_CONTROL_PLANE) != 0
+            && self
+                .drop_remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.inner.send_packet(target_addr, payload).await
+    }
+
+    async fn recv_packet(&self) -> TransportResult<(String, Bytes)> {
+        self.inner.recv_packet().await
+    }
+
+    fn local_addr(&self) -> TransportResult<String> {
+        self.inner.local_addr()
+    }
+}
+
+#[tokio::test]
+async fn subscription_sync_self_heals_after_burst_loss_under_strict_subscription_routing() {
+    let drop_remaining = Arc::new(AtomicUsize::new(2));
+    let dropped_total = Arc::new(AtomicUsize::new(0));
+
+    // Worker drops its initial handshake SubscriptionSync AND 1st retry (2 consecutive frames),
+    // simulating an EP1_WLAN / EP3_GSM burst erasing post-handshake control sync.
+    let worker_tx = DropControlPlaneBurstTransport {
+        inner: UdpTransport::bind("127.0.0.1:0").await.expect("bind worker"),
+        drop_remaining: Arc::clone(&drop_remaining),
+        dropped_total: Arc::clone(&dropped_total),
+    };
+    let mut worker = HermesPort::spawn(
+        worker_tx,
+        HermesPortConfig::new(101)
+            .with_extra_tasks([202])
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(Some(Duration::from_millis(120))),
+    )
+    .expect("spawn worker");
+
+    // Coordinator enforces strict SubscriptionAware routing with include_legacy_peers = false:
+    // without anti-entropy recovery, worker would stay permanently blackholed.
+    let coord = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind coord"),
+        HermesPortConfig::new(101)
+            .with_extra_tasks([202, 303])
+            .with_peer_addr(worker.local_addr())
+            .with_routing_policy(RoutingPolicy::SubscriptionAware {
+                include_legacy_peers: false,
+            })
+            .with_telemetry_interval(None),
+    )
+    .expect("spawn coord");
+
+    coord.wait_ready(Duration::from_secs(2)).await.expect("coord ready");
+    worker.wait_ready(Duration::from_secs(2)).await.expect("worker ready");
+
+    // Wait for staggered retry to heal the erased initial SubscriptionSync automatically.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if coord
+            .peers()
+            .first()
+            .map(|p| p.subscribed_tasks.contains(&202))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial SubscriptionSync did not self-heal after burst loss: {:?}",
+            coord.peers()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(dropped_total.load(Ordering::Relaxed), 2);
+
+    coord
+        .send_tokens_with_options(vec![2020], SendOptions::new().with_task_id(202))
+        .await
+        .expect("broadcast 202");
+    let pkt = worker
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .expect("worker receives 202 after self-heal");
+    assert_eq!(pkt.payload, SemanticPayload::DiscreteTokens(vec![2020]));
+
+    // Now erase ALL 3 burst frames (initial + 2 retries) of a dynamic subscribe_task(303)
+    // to verify periodic soft-state refresh heals even multi-burst blackouts.
+    drop_remaining.store(3, Ordering::Relaxed);
+    worker.subscribe_task(303).await.expect("subscribe 303");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if coord
+            .peers()
+            .first()
+            .map(|p| p.subscribed_tasks.contains(&303))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "periodic SubscriptionSync did not heal dynamic subscribe_task(303): {:?}",
+            coord.peers()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(dropped_total.load(Ordering::Relaxed), 5);
+
+    coord
+        .send_tokens_with_options(vec![3030], SendOptions::new().with_task_id(303))
+        .await
+        .expect("broadcast 303");
+    let pkt303 = worker
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .expect("worker receives 303 after periodic refresh");
+    assert_eq!(pkt303.payload, SemanticPayload::DiscreteTokens(vec![3030]));
+}

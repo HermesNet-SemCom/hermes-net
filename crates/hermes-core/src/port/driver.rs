@@ -50,6 +50,10 @@ use crate::HermesError;
 const HANDSHAKE_WIRE_LEN: usize = PACKET_HEADER_SIZE + HANDSHAKE_MSG_LEN;
 /// Exact wire size of an extended v2 handshake frame (`56B header + 147B signed key share + profile`).
 const HANDSHAKE_EXT_WIRE_LEN: usize = PACKET_HEADER_SIZE + HANDSHAKE_EXT_MSG_LEN;
+/// Number of staggered fast-convergence `SubscriptionSync` retries after handshake or subscription change.
+const SUBSCRIPTION_SYNC_BURST_RETRIES: u8 = 2;
+/// Interval between staggered fast-convergence `SubscriptionSync` retries (spans typical WLAN/GSM bursts).
+const SUBSCRIPTION_SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 
 struct TaskAbortGuard(JoinHandle<()>);
 
@@ -90,6 +94,8 @@ struct PeerSession {
     alignment: AlignmentStatus,
     /// Synchronized semantic task subscriptions advertised by this peer (`None` = legacy peer).
     subscribed_tasks: Option<HashSet<u32>>,
+    /// Remaining fast-convergence `SubscriptionSync` retries to survive initial UDP burst loss.
+    pending_sub_sync_retries: u8,
     cached_reply_handshake: Bytes,
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
@@ -454,12 +460,36 @@ impl<T: Transport> PortDriver<T> {
         );
         liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Staggered fast-convergence SubscriptionSync retry timer (armed only when retries remain).
+        let mut sub_sync_retry_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + SUBSCRIPTION_SYNC_RETRY_INTERVAL,
+            SUBSCRIPTION_SYNC_RETRY_INTERVAL,
+        );
+        sub_sync_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Periodic soft-state SubscriptionSync anti-entropy refresh timer.
+        let sub_sync_periodic_enabled = self.config.subscription_sync_interval.is_some();
+        let sub_sync_periodic_dur = self
+            .config
+            .subscription_sync_interval
+            .unwrap_or(Duration::from_secs(60))
+            .max(Duration::from_millis(50));
+        let mut sub_sync_periodic_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + sub_sync_periodic_dur,
+            sub_sync_periodic_dur,
+        );
+        sub_sync_periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             let has_pending_dials = !self.pending_dials.is_empty();
             let has_inflight_fragments =
                 self.peers.values().any(|p| p.reassembler.inflight_len() > 0);
             let has_ready_scheduled = self.scheduler.has_ready();
             let has_active_peers = !self.peers.is_empty();
+            let has_pending_sub_sync_retries = self
+                .peers
+                .values()
+                .any(|p| p.pending_sub_sync_retries > 0);
 
             // Fair (non-biased) select ensures a sustained inbound UDP flood cannot starve
             // outbound commands, writer backpressure relief, reassembly timers, telemetry, or liveness.
@@ -509,6 +539,14 @@ impl<T: Transport> PortDriver<T> {
 
                 _ = liveness_tick.tick(), if liveness_enabled && has_active_peers => {
                     self.sweep_expired_peers();
+                }
+
+                _ = sub_sync_retry_tick.tick(), if has_pending_sub_sync_retries => {
+                    self.send_pending_subscription_sync_retries();
+                }
+
+                _ = sub_sync_periodic_tick.tick(), if sub_sync_periodic_enabled && has_active_peers => {
+                    self.broadcast_subscription_sync(false);
                 }
             }
         }
@@ -577,12 +615,12 @@ impl<T: Transport> PortDriver<T> {
             }
             RuntimeCommand::SubscribeTask(tid) => {
                 if self.subscribed_tasks.insert(tid) {
-                    self.broadcast_subscription_sync();
+                    self.broadcast_subscription_sync(true);
                 }
             }
             RuntimeCommand::UnsubscribeTask(tid) => {
                 if self.subscribed_tasks.remove(&tid) {
-                    self.broadcast_subscription_sync();
+                    self.broadcast_subscription_sync(true);
                 }
             }
             RuntimeCommand::UpdateSemanticProfile(profile) => {
@@ -824,6 +862,7 @@ impl<T: Transport> PortDriver<T> {
             semantic_profile: signed_msg.semantic_profile,
             alignment,
             subscribed_tasks: prev_subscribed,
+            pending_sub_sync_retries: SUBSCRIPTION_SYNC_BURST_RETRIES,
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
@@ -948,8 +987,11 @@ impl<T: Transport> PortDriver<T> {
         match frame {
             ControlFrame::SubscriptionSync { task_ids } => {
                 if let Some(peer) = self.peers.get_mut(&verified_header.source_node) {
-                    peer.subscribed_tasks = Some(task_ids.into_iter().collect());
-                    self.sync_peer_view();
+                    let next: HashSet<u32> = task_ids.into_iter().collect();
+                    if peer.subscribed_tasks.as_ref() != Some(&next) {
+                        peer.subscribed_tasks = Some(next);
+                        self.sync_peer_view();
+                    }
                 }
             }
             ControlFrame::PeerHeartbeat { .. } => {
@@ -1145,7 +1187,7 @@ impl<T: Transport> PortDriver<T> {
         }
     }
 
-    fn broadcast_subscription_sync(&mut self) {
+    fn broadcast_subscription_sync(&mut self, arm_retries: bool) {
         if self.peers.is_empty() {
             return;
         }
@@ -1156,6 +1198,27 @@ impl<T: Transport> PortDriver<T> {
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
         for peer in self.peers.values_mut() {
+            if arm_retries {
+                peer.pending_sub_sync_retries = SUBSCRIPTION_SYNC_BURST_RETRIES;
+            }
+            if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn send_pending_subscription_sync_retries(&mut self) {
+        let Some(encoded) = self.encode_local_subscription_sync() else {
+            return;
+        };
+        let ts = now_ms();
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        for peer in self.peers.values_mut() {
+            if peer.pending_sub_sync_retries == 0 {
+                continue;
+            }
+            peer.pending_sub_sync_retries -= 1;
             if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
                 let _ = self.ctrl_wire_tx.try_send(wire);
             }

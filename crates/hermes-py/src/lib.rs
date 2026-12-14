@@ -191,7 +191,8 @@ impl PyHermesPort {
         alignment_policy="warn",
         routing_policy="broadcast",
         skip_misaligned_broadcast=false,
-        peer_timeout_ms=None
+        peer_timeout_ms=None,
+        subscription_sync_interval_ms=Some(2000)
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -216,6 +217,7 @@ impl PyHermesPort {
         routing_policy: &str,
         skip_misaligned_broadcast: bool,
         peer_timeout_ms: Option<u64>,
+        subscription_sync_interval_ms: Option<u64>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
@@ -237,7 +239,10 @@ impl PyHermesPort {
             .with_alignment_policy(policy_enum)
             .with_routing_policy(routing_enum)
             .with_skip_misaligned_broadcast(skip_misaligned_broadcast)
-            .with_peer_timeout(peer_timeout_ms.map(Duration::from_millis));
+            .with_peer_timeout(peer_timeout_ms.map(Duration::from_millis))
+            .with_subscription_sync_interval(
+                subscription_sync_interval_ms.map(Duration::from_millis),
+            );
 
         if let Some(prefix_ratio) = fec_prefix_ratio {
             config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
