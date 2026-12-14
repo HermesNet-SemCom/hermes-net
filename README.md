@@ -1,5 +1,11 @@
 # Hermes-Net (`v0.5.1`)
 
+[![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
+[![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)
+[![Crates.io Downloads](https://img.shields.io/crates/d/hermes-net.svg)](https://crates.io/crates/hermes-net)
+[![Publish CI](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/publish.yml/badge.svg)](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/publish.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/hermes-net.svg)](LICENSE-MIT)
+
 > **A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems (MAS) and edge intelligence.**
 
 Hermes-Net provides a high-performance, cryptographically authenticated, replay-resistant semantic transmission control runtime for exchanging high-dimensional latent tensors and discrete semantic tokens across lossy, untrusted public networks, with zero-friction Python bindings for MARL and AI research workflows.
@@ -105,6 +111,19 @@ Every encrypted data frame follows a compact byte-aligned layout where the entir
 
 ## Quick Start
 
+### 0. Install from crates.io (Rust)
+
+```bash
+cargo add hermes-net
+```
+
+Or add directly to your `Cargo.toml`:
+
+```toml
+[dependencies]
+hermes-net = "0.5.1"
+```
+
 ### 1. Rust Core: Build, Test & Run Examples
 
 Requirements: Rust 2021 Edition toolchain (`rustc` / `cargo`).
@@ -114,7 +133,7 @@ Requirements: Rust 2021 Edition toolchain (`rustc` / `cargo`).
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 91 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, routing & doctest suites
+# Run all 92 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, routing & doctest suites
 cargo test --workspace
 
 # Run the pure-Rust two-node encrypted UDP echo example
