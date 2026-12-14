@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use hermes_core::{
+use hermes_net_core::{
     AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryPolicy, FecConfig, HermesError,
     HermesPort, HermesPortConfig, HermesSender, LanDiscovery, LanDiscoveryConfig,
     OutboundQueuePolicy, RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile,
     SendOptions, DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
 };
-use hermes_guard::NodeIdentity;
-use hermes_transport::UdpTransport;
+use hermes_net_guard::NodeIdentity;
+use hermes_net_transport::UdpTransport;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};

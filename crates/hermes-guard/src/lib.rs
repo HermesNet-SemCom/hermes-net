@@ -1,6 +1,6 @@
 //! Cryptographic security layer for **Hermes-Net**.
 //!
-//! `hermes-guard` enforces end-to-end authentication, confidentiality, forward secrecy, and
+//! `hermes-net-guard` enforces end-to-end authentication, confidentiality, forward secrecy, and
 //! replay resistance over untrusted public networks without any plaintext bypass:
 //!
 //! - [`identity::NodeIdentity`]: Persistent Ed25519 keypairs where the 32-byte verifying key
@@ -16,7 +16,7 @@
 //!
 //! ```rust
 //! use bytes::Bytes;
-//! use hermes_guard::{cipher_from_key, GuardedPacket, HandshakeSession, ReplayFilter};
+//! use hermes_net_guard::{cipher_from_key, GuardedPacket, HandshakeSession, ReplayFilter};
 //!
 //! let alice = HandshakeSession::new();
 //! let bob = HandshakeSession::new();

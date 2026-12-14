@@ -1,11 +1,12 @@
 [package]
-name = "hermes-guard"
+name = "hermes-net-guard"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Cryptographic identity, forward-secret handshake, typestate AEAD, and replay protection for Hermes-Net."

@@ -17,12 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
-use hermes_guard::{
+use hermes_net_guard::{
     cipher_from_key, AlignmentStatus, Encrypted, GuardError, GuardedPacket, HandshakeSession,
     NodeIdentity, ReplayFilter, SemanticProfile, SignedHandshakeMessage, HANDSHAKE_EXT_MSG_LEN,
     HANDSHAKE_MSG_LEN,
 };
-use hermes_transport::Transport;
+use hermes_net_transport::Transport;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};

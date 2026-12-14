@@ -15,7 +15,7 @@
 //!
 //! ```rust
 //! use std::time::Duration;
-//! use hermes_core::{SemanticGate, SemanticGateConfig};
+//! use hermes_net_core::{SemanticGate, SemanticGateConfig};
 //!
 //! let cfg = SemanticGateConfig::with_budget(32_000.0)
 //!     .with_min_aois_threshold(0.05)

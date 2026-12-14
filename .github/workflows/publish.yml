@@ -1,0 +1,151 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verification and dry-run packaging without uploading to crates.io"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Clippy, Docs & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy lint gate
+        run: cargo clippy --workspace --exclude hermes-py --all-targets -- -D warnings
+
+      - name: Strict Rustdoc gate
+        env:
+          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+        run: cargo doc --workspace --exclude hermes-py --no-deps
+
+      - name: Run workspace tests and doctests
+        run: cargo test --workspace --exclude hermes-py
+
+      - name: Audit packaged file lists
+        run: |
+          for pkg in hermes-net-guard hermes-net-transport hermes-net-core hermes-net; do
+            echo "=== $pkg ==="
+            cargo package --list -p "$pkg"
+          done
+
+  publish:
+    name: Publish Crates in DAG Order
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Dry-run leaf crates (when dry_run=true)
+        if: ${{ inputs.dry_run == true }}
+        run: |
+          cargo publish --dry-run -p hermes-net-guard
+          cargo publish --dry-run -p hermes-net-transport
+
+      - name: Publish workspace crates to crates.io
+        if: ${{ inputs.dry_run != true }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::Missing CARGO_REGISTRY_TOKEN secret. Add it in GitHub Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          VERSION=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; m=json.load(sys.stdin); print([p['version'] for p in m['packages'] if p['name']=='hermes-net'][0])")
+          echo "Publishing Hermes-Net workspace version: ${VERSION}"
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "v${VERSION}" ]]; then
+            echo "::error::Git tag '${GITHUB_REF_NAME}' does not match workspace version 'v${VERSION}'."
+            exit 1
+          fi
+
+          is_published() {
+            local crate="$1"
+            local ver="$2"
+            curl -fsSL -H "User-Agent: hermes-net-release-ci" \
+              "https://crates.io/api/v1/crates/${crate}/${ver}" >/dev/null 2>&1
+          }
+
+          is_in_sparse_index() {
+            local crate="$1"
+            local ver="$2"
+            local p1="${crate:0:2}"
+            local p2="${crate:2:2}"
+            curl -fsSL -H "User-Agent: hermes-net-release-ci" \
+              "https://index.crates.io/${p1}/${p2}/${crate}" 2>/dev/null \
+              | grep -q "\"vers\":\"${ver}\""
+          }
+
+          wait_until_indexed() {
+            local crate="$1"
+            local ver="$2"
+            for i in $(seq 1 30); do
+              if is_in_sparse_index "$crate" "$ver"; then
+                echo "Verified ${crate}@${ver} is live in crates.io sparse index."
+                sleep 5
+                return 0
+              fi
+              echo "Waiting for ${crate}@${ver} to appear in crates.io sparse index (${i}/30)..."
+              sleep 10
+            done
+            echo "::error::Timed out waiting for ${crate}@${ver} in crates.io sparse index"
+            exit 1
+          }
+
+          publish_crate() {
+            local crate="$1"
+            if is_published "$crate" "$VERSION"; then
+              echo "Skipping ${crate}@${VERSION} (already published on crates.io)."
+              wait_until_indexed "$crate" "$VERSION"
+              return 0
+            fi
+            echo "Publishing ${crate}@${VERSION}..."
+            cargo publish -p "$crate"
+            wait_until_indexed "$crate" "$VERSION"
+          }
+
+          # Strict acyclic dependency DAG order:
+          #   Layer 1 (leaf crates): hermes-net-guard, hermes-net-transport
+          #   Layer 2 (core crate):  hermes-net-core
+          #   Layer 3 (facade):      hermes-net
+          publish_crate hermes-net-guard
+          publish_crate hermes-net-transport
+          publish_crate hermes-net-core
+          publish_crate hermes-net

@@ -10,7 +10,7 @@
 //! # Example
 //!
 //! ```rust
-//! use hermes_core::{compute_link_advice, RecommendedQuantize, TelemetryFrame};
+//! use hermes_net_core::{compute_link_advice, RecommendedQuantize, TelemetryFrame};
 //!
 //! let probe = TelemetryFrame {
 //!     is_echo: false,

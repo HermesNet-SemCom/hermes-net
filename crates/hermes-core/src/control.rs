@@ -1,7 +1,7 @@
 //! Encrypted control-plane multiplexing codec (`FLAG_CONTROL_PLANE`, wire bit 6).
 //!
-//! Every [`ControlFrame`] is encrypted inside [`hermes_guard::GuardedPacket<Encrypted>`]
-//! (ChaCha20-Poly1305 AEAD + 64-bit sliding-window [`hermes_guard::ReplayFilter`]) and
+//! Every [`ControlFrame`] is encrypted inside [`hermes_net_guard::GuardedPacket<Encrypted>`]
+//! (ChaCha20-Poly1305 AEAD + 64-bit sliding-window [`hermes_net_guard::ReplayFilter`]) and
 //! transmitted over `PortDriver`'s high-priority control writer lane:
 //!
 //! - [`ControlFrame::SubscriptionSync`] (`0x01`): Advertises the sender's subscribed semantic

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hermes_guard::{
+use hermes_net_guard::{
     AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile, PUBLIC_KEY_LEN,
     SEMANTIC_PROFILE_LEN, SIGNATURE_LEN,
 };
@@ -209,13 +209,13 @@ impl DiscoveryBeacon {
         transcript.extend_from_slice(DISCOVERY_SIG_DOMAIN);
         transcript.extend_from_slice(&bytes[..body_len]);
         if !NodeIdentity::verify_bytes(&node_id, &transcript, &signature) {
-            return Err(HermesError::Guard(hermes_guard::GuardError::InvalidSignature));
+            return Err(HermesError::Guard(hermes_net_guard::GuardError::InvalidSignature));
         }
 
         let drift = current_time_ms.abs_diff(timestamp_ms);
         if drift > max_time_drift_ms {
             return Err(HermesError::Guard(
-                hermes_guard::GuardError::TimeDriftExceeded {
+                hermes_net_guard::GuardError::TimeDriftExceeded {
                     timestamp_ms,
                     current_time_ms,
                     max_drift_ms: max_time_drift_ms,
@@ -436,17 +436,17 @@ impl LanDiscovery {
     ) -> HermesResult<Self> {
         let socket = UdpSocket::bind(&config.bind_addr)
             .await
-            .map_err(hermes_transport::TransportError::Io)?;
+            .map_err(hermes_net_transport::TransportError::Io)?;
         if let Some(group) = config.multicast_group {
             socket
                 .join_multicast_v4(group, Ipv4Addr::UNSPECIFIED)
-                .map_err(hermes_transport::TransportError::Io)?;
+                .map_err(hermes_net_transport::TransportError::Io)?;
             let _ = socket.set_multicast_loop_v4(true);
             let _ = socket.set_multicast_ttl_v4(1);
         }
         let local_addr = socket
             .local_addr()
-            .map_err(hermes_transport::TransportError::Io)?
+            .map_err(hermes_net_transport::TransportError::Io)?
             .to_string();
 
         let semantic_profile = Arc::new(RwLock::new(config.semantic_profile));

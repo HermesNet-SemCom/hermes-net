@@ -19,8 +19,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use hermes_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
-use hermes_transport::{Transport, UdpTransport};
+use hermes_net_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
+use hermes_net_transport::{Transport, UdpTransport};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 

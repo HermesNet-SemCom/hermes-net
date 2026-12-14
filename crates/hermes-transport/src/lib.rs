@@ -1,6 +1,6 @@
 //! Hardware-agnostic asynchronous transport abstraction and UDP drivers for **Hermes-Net**.
 //!
-//! `hermes-transport` decouples the semantic networking runtime from concrete physical links:
+//! `hermes-net-transport` decouples the semantic networking runtime from concrete physical links:
 //!
 //! - [`traits::Transport`]: Minimal async datagram trait (`send_packet`, `recv_packet`, `local_addr`).
 //! - [`udp::UdpTransport`]: High-performance Tokio async UDP driver reusing a single 64 KiB

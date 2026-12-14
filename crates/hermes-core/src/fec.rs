@@ -13,7 +13,7 @@
 //! # Example
 //!
 //! ```rust
-//! use hermes_core::{rs_encode_parity, rs_recover_data};
+//! use hermes_net_core::{rs_encode_parity, rs_recover_data};
 //!
 //! let d0 = vec![1u8, 2, 3, 4];
 //! let d1 = vec![5u8, 6, 7, 8];

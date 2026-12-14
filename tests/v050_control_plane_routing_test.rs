@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hermes_core::{
+use hermes_net::core::{
     AlignmentPolicy, DeliveryPolicy, FecConfig, HermesPort, HermesPortConfig, OutboundQueuePolicy,
     PacketHeader, RoutingPolicy, SemanticPayload, SemanticProfile, SendOptions, DTYPE_FP32,
     FLAG_CONTROL_PLANE, MAX_OPAQUE_CONTROL_PAYLOAD,
 };
-use hermes_transport::{Transport, TransportResult, UdpTransport};
+use hermes_net::transport::{Transport, TransportResult, UdpTransport};
 use tokio::net::UdpSocket;
 
 /// Transport wrapper injecting fixed per-send serialization delay to create deterministic backpressure.
@@ -31,7 +31,7 @@ struct SlowSendTransport {
 impl Transport for SlowSendTransport {
     async fn send_packet(&self, target_addr: &str, payload: Bytes) -> TransportResult<()> {
         // Don't delay handshakes so initial setup completes fast; delay encrypted data frames.
-        if payload.len() >= 4 && (payload[3] & hermes_core::FLAG_HANDSHAKE) == 0 {
+        if payload.len() >= 4 && (payload[3] & hermes_net::core::FLAG_HANDSHAKE) == 0 {
             tokio::time::sleep(self.send_delay).await;
         }
         self.inner.send_packet(target_addr, payload).await
@@ -58,7 +58,7 @@ impl Transport for DropFirstFragTransport {
     async fn send_packet(&self, target_addr: &str, payload: Bytes) -> TransportResult<()> {
         if self.armed.load(Ordering::Relaxed) > 0
             && payload.len() >= 4
-            && (payload[3] & hermes_core::FLAG_FRAGMENTED) != 0
+            && (payload[3] & hermes_net::core::FLAG_FRAGMENTED) != 0
             && self.dropped_once.fetch_add(1, Ordering::Relaxed) == 0
         {
             return Ok(());

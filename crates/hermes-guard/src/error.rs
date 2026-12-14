@@ -1,4 +1,4 @@
-//! Error types for the `hermes-guard` cryptographic defense layer.
+//! Error types for the `hermes-net-guard` cryptographic defense layer.
 
 use thiserror::Error;
 
@@ -49,5 +49,5 @@ pub enum GuardError {
     Io(#[from] std::io::Error),
 }
 
-/// Convenience result alias for `hermes-guard`.
+/// Convenience result alias for `hermes-net-guard`.
 pub type GuardResult<T> = Result<T, GuardError>;

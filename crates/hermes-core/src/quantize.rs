@@ -1,6 +1,6 @@
 //! Online tensor quantization and ISFR prefix-truncation codecs.
 //!
-//! Provides model-agnostic, pure-Rust representation codecs directly inside `hermes-core`:
+//! Provides model-agnostic, pure-Rust representation codecs directly inside `hermes-net-core`:
 //! - `FP32 <-> FP16` (`2×` bandwidth reduction)
 //! - Symmetric per-tensor `FP32 <-> QINT8` (`~4×` bandwidth reduction)
 //! - ISFR monotonic prefix truncation (`DTYPE_FP32_PREFIX` / `DTYPE_FP16_PREFIX`) with

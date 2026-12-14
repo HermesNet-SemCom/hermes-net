@@ -12,11 +12,11 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use hermes_core::{
+use hermes_net::core::{
     quantize_fp32_to_fp16, DeliveryPolicy, FecConfig, HermesPort, HermesPortConfig, DTYPE_FP16,
     DTYPE_FP32,
 };
-use hermes_transport::{ChannelSimConfig, ChannelSimTransport, Transport, UdpTransport};
+use hermes_net::transport::{ChannelSimConfig, ChannelSimTransport, Transport, UdpTransport};
 
 struct AblationResult {
     delivered: usize,

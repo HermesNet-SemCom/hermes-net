@@ -2,7 +2,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
-use hermes_guard::{Encrypted, GuardError, GuardedPacket, ReplayFilter, WIRE_HEADER_LEN};
+use hermes_net_guard::{Encrypted, GuardError, GuardedPacket, ReplayFilter, WIRE_HEADER_LEN};
 
 use crate::error::{HermesError, HermesResult};
 
@@ -526,7 +526,7 @@ fn maybe_decompress_body(header: &PacketHeader, body: Bytes) -> HermesResult<Byt
 
 #[cfg(test)]
 mod tests {
-    use hermes_guard::cipher_from_key;
+    use hermes_net_guard::cipher_from_key;
 
     use super::*;
 

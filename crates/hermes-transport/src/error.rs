@@ -1,4 +1,4 @@
-//! Error types for the `hermes-transport` network I/O abstraction layer.
+//! Error types for the `hermes-net-transport` network I/O abstraction layer.
 
 use thiserror::Error;
 
@@ -53,5 +53,5 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
 }
 
-/// Convenience result alias for `hermes-transport`.
+/// Convenience result alias for `hermes-net-transport`.
 pub type TransportResult<T> = Result<T, TransportError>;

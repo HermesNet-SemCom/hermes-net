@@ -2,7 +2,7 @@
 //! quantization support for `hermes-py`.
 
 use bytes::Bytes;
-use hermes_core::{
+use hermes_net_core::{
     dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,
     expand_prefix_fp32, quantize_fp32_to_fp16, quantize_fp32_to_qint8, truncate_prefix_fp16,
     truncate_prefix_fp32, SemanticPayload, DTYPE_FP16, DTYPE_FP16_PREFIX, DTYPE_FP32,

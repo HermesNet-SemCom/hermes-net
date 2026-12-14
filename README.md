@@ -74,12 +74,12 @@ hermes-net/
 └── LICENSE-APACHE
 ```
 
-Dependency DAG is strictly acyclic:
+Dependency DAG is strictly acyclic (`crates.io` packages: `hermes-net-guard`, `hermes-net-transport`, `hermes-net-core`, and facade `hermes-net`):
 
 ```text
-hermes-guard ──┐
-               ├──▶ hermes-core ──▶ hermes-py
-hermes-transport ─┘
+hermes-net-guard ──┐
+                   ├──▶ hermes-net-core ──▶ hermes-net / hermes-py
+hermes-net-transport ┘
 ```
 
 ---

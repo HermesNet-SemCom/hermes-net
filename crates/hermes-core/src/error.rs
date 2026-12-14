@@ -1,7 +1,7 @@
-//! Unified error hierarchy (`HermesError`) and result alias for `hermes-core`.
+//! Unified error hierarchy (`HermesError`) and result alias for `hermes-net-core`.
 
-use hermes_guard::GuardError;
-use hermes_transport::TransportError;
+use hermes_net_guard::GuardError;
+use hermes_net_transport::TransportError;
 use thiserror::Error;
 
 /// Unified error type across the Hermes-Net core runtime.
@@ -46,7 +46,7 @@ pub enum HermesError {
     #[error("malformed packet: {0}")]
     MalformedPacket(String),
 
-    /// Cryptographic, handshake, or replay-defense error from `hermes-guard`.
+    /// Cryptographic, handshake, or replay-defense error from `hermes-net-guard`.
     #[error("guard error: {0}")]
     Guard(#[from] GuardError),
 
@@ -54,7 +54,7 @@ pub enum HermesError {
     #[error("crypto error: {0}")]
     CryptoError(String),
 
-    /// Transport I/O or driver error from `hermes-transport`.
+    /// Transport I/O or driver error from `hermes-net-transport`.
     #[error("transport error: {0}")]
     Transport(#[from] TransportError),
 
@@ -75,5 +75,5 @@ pub enum HermesError {
     Io(#[from] std::io::Error),
 }
 
-/// Convenience result alias for `hermes-core`.
+/// Convenience result alias for `hermes-net-core`.
 pub type HermesResult<T> = Result<T, HermesError>;

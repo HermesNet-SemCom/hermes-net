@@ -1,7 +1,7 @@
 //! Core dynamic semantic envelope, quantization, fragmentation, and multi-peer runtime for
 //! **Hermes-Net**.
 //!
-//! `hermes-core` brings together the protocol data structures and high-cohesion runtime:
+//! `hermes-net-core` brings together the protocol data structures and high-cohesion runtime:
 //!
 //! - [`packet`]: Compact big-endian [`PacketHeader`] (56-byte AAD), dynamic [`SemanticPayload`]
 //!   (`LatentTensor`, `DiscreteTokens`, `RawBytes`), and LZ4-capable [`SemanticPacket`] seal/open
@@ -29,11 +29,11 @@
 //!
 //! ```rust
 //! use bytes::Bytes;
-//! use hermes_core::{
+//! use hermes_net_core::{
 //!     quantize_fp32_to_fp16, dequantize_fp16_to_fp32, PacketHeader, SemanticPacket,
 //!     SemanticPayload, DTYPE_FP16, FLAG_COMPRESSED,
 //! };
-//! use hermes_guard::{cipher_from_key, ReplayFilter};
+//! use hermes_net_guard::{cipher_from_key, ReplayFilter};
 //!
 //! let cipher = cipher_from_key(&[0x42; 32]);
 //! let mut replay = ReplayFilter::new(5_000);
@@ -87,7 +87,7 @@ pub use discovery::{
     DEFAULT_DISCOVERY_MULTICAST, DEFAULT_DISCOVERY_PORT, DISCOVERY_MAGIC, DISCOVERY_VERSION,
 };
 pub use error::{HermesError, HermesResult};
-pub use hermes_guard::{AlignmentPolicy, AlignmentStatus, SemanticProfile};
+pub use hermes_net_guard::{AlignmentPolicy, AlignmentStatus, SemanticProfile};
 pub use fec::{
     generate_prefix_fec_shards, rs_encode_parity, rs_recover_data, FecConfig, FecParityHeader,
     FEC_PARITY_HEADER_LEN, MAX_RS_SHARDS,

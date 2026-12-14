@@ -1,14 +1,15 @@
 [package]
-name = "hermes-transport"
+name = "hermes-net-transport"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Transport hardware abstraction and async UDP driver for Hermes-Net."
+description = "Transport hardware abstraction, async UDP driver, and burst-loss channel simulator for Hermes-Net."
 
 [dependencies]
 async-trait.workspace = true

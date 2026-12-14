@@ -18,9 +18,9 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 bytes.workspace = true
-hermes-core.workspace = true
-hermes-guard.workspace = true
-hermes-transport.workspace = true
+hermes-net-core.workspace = true
+hermes-net-guard.workspace = true
+hermes-net-transport.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
 tokio.workspace = true

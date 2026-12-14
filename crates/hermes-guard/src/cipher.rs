@@ -52,7 +52,7 @@ pub fn cipher_from_key(key: &[u8; 32]) -> ChaCha20Poly1305 {
 ///
 /// ```compile_fail
 /// use bytes::Bytes;
-/// use hermes_guard::cipher::{Encrypted, GuardedPacket};
+/// use hermes_net_guard::cipher::{Encrypted, GuardedPacket};
 ///
 /// fn transmit(_pkt: GuardedPacket<Encrypted>) {}
 ///
