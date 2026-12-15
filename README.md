@@ -133,7 +133,7 @@ Requirements: Rust 2021 Edition toolchain (`rustc` / `cargo`).
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 92 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, routing & doctest suites
+# Run all 94 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, routing & doctest suites
 cargo test --workspace
 
 # Run the pure-Rust two-node encrypted UDP echo example

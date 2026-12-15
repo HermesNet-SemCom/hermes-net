@@ -656,3 +656,147 @@ async fn subscription_sync_self_heals_after_burst_loss_under_strict_subscription
         .expect("worker receives 303 after periodic refresh");
     assert_eq!(pkt303.payload, SemanticPayload::DiscreteTokens(vec![3030]));
 }
+
+#[tokio::test]
+async fn asymmetric_multitask_hot_rehandshake_converges_without_control_storm() {
+    let p_v1 = SemanticProfile::from_codebook_bytes(b"a2-codebook-v1", 1, 700, 128);
+    let p_v2 = SemanticProfile::from_codebook_bytes(b"a2-codebook-v2", 2, 700, 128);
+
+    // Agent primary task_id = 101, extra task = 0 (control/coordination domain).
+    let agent = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind agent"),
+        HermesPortConfig::new(101)
+            .with_extra_tasks([0])
+            .with_semantic_profile(Some(p_v1))
+            .with_alignment_policy(AlignmentPolicy::WarnAndAllow)
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(None),
+    )
+    .expect("spawn agent");
+
+    // Coordinator only subscribes to task 0; Collector2 subscribes to [0, 102] (NOT 101!).
+    let coord = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind coord"),
+        HermesPortConfig::new(0)
+            .with_peer_addr(agent.local_addr())
+            .with_semantic_profile(Some(p_v1))
+            .with_alignment_policy(AlignmentPolicy::WarnAndAllow)
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(None),
+    )
+    .expect("spawn coord");
+
+    let collector2 = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind col2"),
+        HermesPortConfig::new(0)
+            .with_extra_tasks([102])
+            .with_peer_addr(agent.local_addr())
+            .with_semantic_profile(Some(p_v1))
+            .with_alignment_policy(AlignmentPolicy::WarnAndAllow)
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(None),
+    )
+    .expect("spawn col2");
+
+    agent.wait_peers(2, Duration::from_secs(2)).await.expect("agent 2 peers");
+    coord.wait_ready(Duration::from_secs(2)).await.expect("coord ready");
+    collector2.wait_ready(Duration::from_secs(2)).await.expect("col2 ready");
+
+    // Agent evolves its codebook online: hot re-handshakes must reuse handshake_task_id=0
+    // so Coordinator ([0]) and Collector2 ([0, 102]) accept instead of silently dropping!
+    agent.update_semantic_profile(Some(p_v2)).await.expect("agent update v2");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let coord_v2 = coord
+            .peers()
+            .first()
+            .and_then(|p| p.semantic_profile)
+            == Some(p_v2);
+        let col2_v2 = collector2
+            .peers()
+            .first()
+            .and_then(|p| p.semantic_profile)
+            == Some(p_v2);
+        if coord_v2 && col2_v2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "asymmetric hot re-handshake failed to converge: coord={:?}, col2={:?}",
+            coord.peers(),
+            collector2.peers()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(coord.stats().packets_dropped_malformed, 0);
+    assert_eq!(collector2.stats().packets_dropped_malformed, 0);
+
+    // Wait past the 2-shot SubscriptionSync retry window (~350ms), then verify zero ongoing
+    // handshake storm (pending_dials must be completely drained).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ctrl_bytes_after_settle = agent.stats().control_bytes_sent;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        agent.stats().control_bytes_sent,
+        ctrl_bytes_after_settle,
+        "expected zero residual handshake retry traffic after asymmetric hot re-handshake"
+    );
+}
+
+#[tokio::test]
+async fn pending_dials_exponential_backoff_and_peer_timeout_eviction() {
+    // Part A: Without peer_timeout, retries back off exponentially (25->50->100->200->400->500ms)
+    // instead of flooding at 40 Hz (~18 packets in 450ms).
+    let sink_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind sink_a");
+    let sink_a_addr = sink_a.local_addr().unwrap().to_string();
+
+    let _dialer_a = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind dialer_a"),
+        HermesPortConfig::new(10)
+            .with_peer_addr(sink_a_addr)
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(None),
+    )
+    .expect("spawn dialer_a");
+
+    let mut count_a = 0usize;
+    let mut buf = [0u8; 512];
+    let end_a = tokio::time::Instant::now() + Duration::from_millis(450);
+    while tokio::time::Instant::now() < end_a {
+        let rem = end_a.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(_)) = tokio::time::timeout(rem, sink_a.recv_from(&mut buf)).await {
+            count_a += 1;
+        }
+    }
+    assert!(
+        (3..=7).contains(&count_a),
+        "expected exponential backoff (3..=7 handshakes in 450ms, not 40 Hz flood), got {count_a}"
+    );
+
+    // Part B: With peer_timeout = 140ms, unresponsive pending_dials are evicted and go completely silent.
+    let sink_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind sink_b");
+    let sink_b_addr = sink_b.local_addr().unwrap().to_string();
+
+    let _dialer_b = HermesPort::spawn(
+        UdpTransport::bind("127.0.0.1:0").await.expect("bind dialer_b"),
+        HermesPortConfig::new(10)
+            .with_peer_addr(sink_b_addr)
+            .with_peer_timeout(Some(Duration::from_millis(140)))
+            .with_telemetry_interval(None)
+            .with_subscription_sync_interval(None),
+    )
+    .expect("spawn dialer_b");
+
+    // Wait beyond peer_timeout and drain any packets emitted before eviction.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    while sink_b.try_recv_from(&mut buf).is_ok() {}
+
+    // After eviction, no more handshake datagrams should arrive.
+    let extra = tokio::time::timeout(Duration::from_millis(220), sink_b.recv_from(&mut buf)).await;
+    assert!(
+        extra.is_err(),
+        "expected zero handshake retries after peer_timeout evicted unresponsive pending_dial"
+    );
+}

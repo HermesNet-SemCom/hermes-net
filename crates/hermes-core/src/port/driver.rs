@@ -54,6 +54,8 @@ const HANDSHAKE_EXT_WIRE_LEN: usize = PACKET_HEADER_SIZE + HANDSHAKE_EXT_MSG_LEN
 const SUBSCRIPTION_SYNC_BURST_RETRIES: u8 = 2;
 /// Interval between staggered fast-convergence `SubscriptionSync` retries (spans typical WLAN/GSM bursts).
 const SUBSCRIPTION_SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+/// Upper cap for exponential backoff between unanswered `FLAG_HANDSHAKE` dial retries.
+const HANDSHAKE_RETRY_MAX_INTERVAL: Duration = Duration::from_millis(500);
 
 struct TaskAbortGuard(JoinHandle<()>);
 
@@ -94,6 +96,8 @@ struct PeerSession {
     alignment: AlignmentStatus,
     /// Synchronized semantic task subscriptions advertised by this peer (`None` = legacy peer).
     subscribed_tasks: Option<HashSet<u32>>,
+    /// Task domain ID used when this peer session originally handshook (reused on hot re-handshake).
+    handshake_task_id: u32,
     /// Remaining fast-convergence `SubscriptionSync` retries to survive initial UDP burst loss.
     pending_sub_sync_retries: u8,
     cached_reply_handshake: Bytes,
@@ -170,18 +174,24 @@ impl PeerSession {
 
 struct PendingHandshake {
     session: HandshakeSession,
+    task_id: u32,
+    is_initiator_hint: bool,
+    signed_at_ms: u64,
     cached_frame: Bytes,
+    created_at: Instant,
+    next_retry_at: Instant,
+    current_backoff: Duration,
 }
 
 impl PendingHandshake {
-    fn create(
+    fn build_wire_frame(
+        session: &HandshakeSession,
         identity: &NodeIdentity,
         task_id: u32,
+        now: u64,
         is_initiator_hint: bool,
         semantic_profile: Option<SemanticProfile>,
-    ) -> Self {
-        let session = HandshakeSession::new();
-        let now = now_ms();
+    ) -> Bytes {
         let signed = session.create_signed_message_with_profile(
             identity,
             now,
@@ -194,10 +204,61 @@ impl PendingHandshake {
         let mut buf = BytesMut::with_capacity(PACKET_HEADER_SIZE + encoded_msg.len());
         buf.put_slice(&header.to_bytes());
         buf.put_slice(&encoded_msg);
+        buf.freeze()
+    }
+
+    fn create(
+        identity: &NodeIdentity,
+        task_id: u32,
+        is_initiator_hint: bool,
+        semantic_profile: Option<SemanticProfile>,
+        initial_backoff: Duration,
+    ) -> Self {
+        let session = HandshakeSession::new();
+        let signed_at_ms = now_ms();
+        let cached_frame = Self::build_wire_frame(
+            &session,
+            identity,
+            task_id,
+            signed_at_ms,
+            is_initiator_hint,
+            semantic_profile,
+        );
+        let created_at = Instant::now();
+        let current_backoff = initial_backoff.max(Duration::from_millis(5));
 
         Self {
             session,
-            cached_frame: buf.freeze(),
+            task_id,
+            is_initiator_hint,
+            signed_at_ms,
+            cached_frame,
+            created_at,
+            next_retry_at: created_at + current_backoff,
+            current_backoff,
+        }
+    }
+
+    /// Re-signs the cached handshake frame with a fresh UNIX timestamp if it has aged past half
+    /// of `max_time_drift_ms`, preventing backed-off retries to late-starting peers from hitting
+    /// `TimeDriftExceeded`.
+    fn refresh_timestamp_if_stale(
+        &mut self,
+        identity: &NodeIdentity,
+        semantic_profile: Option<SemanticProfile>,
+        max_time_drift_ms: u64,
+    ) {
+        let now = now_ms();
+        if now.saturating_sub(self.signed_at_ms) >= (max_time_drift_ms / 2).max(1) {
+            self.signed_at_ms = now;
+            self.cached_frame = Self::build_wire_frame(
+                &self.session,
+                identity,
+                self.task_id,
+                now,
+                self.is_initiator_hint,
+                semantic_profile,
+            );
         }
     }
 }
@@ -517,12 +578,7 @@ impl<T: Transport> PortDriver<T> {
                 }
 
                 _ = retry_tick.tick(), if has_pending_dials => {
-                    for (peer_addr, pending) in &self.pending_dials {
-                        let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
-                            peer_addr: peer_addr.clone(),
-                            frame: pending.cached_frame.clone(),
-                        });
-                    }
+                    self.retry_pending_dials();
                 }
 
                 _ = reassembly_tick.tick(), if has_inflight_fragments => {
@@ -537,7 +593,7 @@ impl<T: Transport> PortDriver<T> {
                     self.send_peer_heartbeats();
                 }
 
-                _ = liveness_tick.tick(), if liveness_enabled && has_active_peers => {
+                _ = liveness_tick.tick(), if liveness_enabled && (has_active_peers || has_pending_dials) => {
                     self.sweep_expired_peers();
                 }
 
@@ -553,11 +609,16 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn start_dial(&mut self, peer_addr: String) {
+        self.start_dial_with_task(peer_addr, self.config.task_id);
+    }
+
+    fn start_dial_with_task(&mut self, peer_addr: String, task_id: u32) {
         let hs = PendingHandshake::create(
             &self.config.identity,
-            self.config.task_id,
+            task_id,
             true,
             self.config.semantic_profile,
+            self.config.handshake_retry_interval,
         );
         let frame = hs.cached_frame.clone();
         self.pending_dials.insert(peer_addr.clone(), hs);
@@ -567,16 +628,53 @@ impl<T: Transport> PortDriver<T> {
         });
     }
 
+    fn retry_pending_dials(&mut self) {
+        let now = Instant::now();
+        if let Some(timeout) = self.config.peer_timeout {
+            self.pending_dials.retain(|addr, pending| {
+                let keep = now.saturating_duration_since(pending.created_at) < timeout;
+                if !keep {
+                    debug!(peer = %addr, "evicted unresponsive pending dial after peer_timeout");
+                }
+                keep
+            });
+        }
+
+        let max_backoff = HANDSHAKE_RETRY_MAX_INTERVAL.max(self.config.handshake_retry_interval);
+        for (peer_addr, pending) in &mut self.pending_dials {
+            if now < pending.next_retry_at {
+                continue;
+            }
+            pending.refresh_timestamp_if_stale(
+                &self.config.identity,
+                self.config.semantic_profile,
+                self.config.max_time_drift_ms,
+            );
+            let _ = self.ctrl_wire_tx.try_send(WireFrame::SignedHandshake {
+                peer_addr: peer_addr.clone(),
+                frame: pending.cached_frame.clone(),
+            });
+            pending.current_backoff = pending
+                .current_backoff
+                .saturating_mul(2)
+                .min(max_backoff);
+            pending.next_retry_at = now + pending.current_backoff;
+        }
+    }
+
     fn handle_update_semantic_profile(&mut self, new_profile: Option<SemanticProfile>) {
         self.config.semantic_profile = new_profile;
 
-        // Collect all known peer addresses (active + pending) to initiate hot re-handshakes.
-        let mut target_addrs: HashSet<String> = self
+        // Collect all known peer addresses (active + pending) along with the exact `task_id`
+        // used when each session handshook so asymmetric multi-task meshes re-handshake cleanly.
+        let mut target_dials: HashMap<String, u32> = self
             .peers
             .values()
-            .map(|p| p.peer_addr.clone())
+            .map(|p| (p.peer_addr.clone(), p.handshake_task_id))
             .collect();
-        target_addrs.extend(self.pending_dials.keys().cloned());
+        for (addr, pending) in &self.pending_dials {
+            target_dials.entry(addr.clone()).or_insert(pending.task_id);
+        }
 
         // Immediately re-evaluate alignment on active sessions against our updated profile.
         let local_profile = self.config.semantic_profile;
@@ -598,8 +696,8 @@ impl<T: Transport> PortDriver<T> {
             self.sync_link_metrics();
         }
 
-        for addr in target_addrs {
-            self.start_dial(addr);
+        for (addr, task_id) in target_dials {
+            self.start_dial_with_task(addr, task_id);
         }
     }
 
@@ -663,9 +761,14 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
-        // Telemetry and encrypted control-plane frames are authenticated per-peer and bypass task_id filtering.
+        // Telemetry, encrypted control-plane frames, and hot re-handshakes from an already
+        // established peer bypass primary task_id filtering so asymmetric multi-task meshes can
+        // re-key without being dropped on mismatched primary task IDs.
+        let is_known_peer_rehandshake =
+            header.is_handshake() && self.peers.contains_key(&header.source_node);
         if !header.is_telemetry()
             && !header.is_control_plane()
+            && !is_known_peer_rehandshake
             && !self.subscribed_tasks.contains(&header.task_id)
         {
             self.stats
@@ -815,6 +918,7 @@ impl<T: Transport> PortDriver<T> {
                     header.task_id,
                     false,
                     self.config.semantic_profile,
+                    self.config.handshake_retry_interval,
                 ),
                 false,
             ),
@@ -846,10 +950,15 @@ impl<T: Transport> PortDriver<T> {
             });
         }
 
-        let prev_subscribed = self
-            .peers
-            .get(&header.source_node)
-            .and_then(|p| p.subscribed_tasks.clone());
+        let (prev_subscribed, prev_handshake_task_id) = match self.peers.get(&header.source_node) {
+            Some(p) => (p.subscribed_tasks.clone(), Some(p.handshake_task_id)),
+            None => (None, None),
+        };
+        let handshake_task_id = if self.subscribed_tasks.contains(&header.task_id) {
+            header.task_id
+        } else {
+            prev_handshake_task_id.unwrap_or(header.task_id)
+        };
 
         let session = PeerSession {
             peer_addr: src_addr.to_string(),
@@ -862,6 +971,7 @@ impl<T: Transport> PortDriver<T> {
             semantic_profile: signed_msg.semantic_profile,
             alignment,
             subscribed_tasks: prev_subscribed,
+            handshake_task_id,
             pending_sub_sync_retries: SUBSCRIPTION_SYNC_BURST_RETRIES,
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
@@ -1281,10 +1391,26 @@ impl<T: Transport> PortDriver<T> {
         };
         let timeout_ms = timeout.as_millis() as u64;
         let now = now_ms();
+        let now_inst = Instant::now();
         let before = self.peers.len();
+        let mut evicted_addrs = Vec::new();
         self.peers.retain(|_, peer| {
             let last = peer.last_seen_ms.load(Ordering::Relaxed);
-            now.saturating_sub(last) <= timeout_ms
+            let alive = now.saturating_sub(last) <= timeout_ms;
+            if !alive {
+                evicted_addrs.push(peer.peer_addr.clone());
+            }
+            alive
+        });
+        for addr in &evicted_addrs {
+            self.pending_dials.remove(addr);
+        }
+        self.pending_dials.retain(|addr, pending| {
+            let keep = now_inst.saturating_duration_since(pending.created_at) < timeout;
+            if !keep {
+                debug!(peer = %addr, "evicted unresponsive pending dial after peer_timeout");
+            }
+            keep
         });
         let evicted = before.saturating_sub(self.peers.len());
         if evicted > 0 {
