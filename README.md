@@ -1,4 +1,4 @@
-# Hermes-Net (`v0.5.1`)
+# Hermes-Net (`v0.5.2`)
 
 [![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
 [![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)
@@ -45,7 +45,7 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.5.1)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.5.2)
 ├── crates/
 │   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, SemanticProfile alignment, AEAD, ReplayFilter
 │   ├── hermes-transport/       # Async `Transport` trait, `UdpTransport`, `LossyTransport`, `ChannelSimTransport`
@@ -121,7 +121,7 @@ Or add directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hermes-net = "0.5.1"
+hermes-net = "0.5.2"
 ```
 
 ### 1. Rust Core: Build, Test & Run Examples
