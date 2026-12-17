@@ -1,11 +1,13 @@
 //! High-performance asynchronous Tokio UDP transport and simulated lossy-channel wrapper.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
 use crate::error::{TransportError, TransportResult};
@@ -28,6 +30,70 @@ impl UdpTransport {
         let socket = UdpSocket::bind(listen_addr)
             .await
             .map_err(|source| TransportError::BindFailed {
+                addr: listen_addr.to_string(),
+                source,
+            })?;
+        let local_addr = socket.local_addr()?.to_string();
+        Ok(Self {
+            socket: Arc::new(socket),
+            local_addr,
+            recv_buf: Arc::new(tokio::sync::Mutex::new(vec![0u8; MAX_UDP_DATAGRAM_LEN])),
+        })
+    }
+
+    /// Binds an asynchronous UDP socket to `listen_addr` with custom OS receive/send socket buffer
+    /// sizes (`SO_RCVBUF` / `SO_SNDBUF`).
+    ///
+    /// Raising `recv_buf_bytes` (e.g. `2 * 1024 * 1024`) prevents kernel datagram drops when
+    /// streaming large fragmented latent tensors (`68–272 KiB` per step) with fragment burst
+    /// pacing disabled on high-speed LANs.
+    pub async fn bind_with_buffers(
+        listen_addr: &str,
+        recv_buf_bytes: Option<usize>,
+        send_buf_bytes: Option<usize>,
+    ) -> TransportResult<Self> {
+        let addr: SocketAddr = listen_addr
+            .to_socket_addrs()
+            .map_err(|source| TransportError::BindFailed {
+                addr: listen_addr.to_string(),
+                source,
+            })?
+            .next()
+            .ok_or_else(|| TransportError::InvalidAddress {
+                addr: listen_addr.to_string(),
+                reason: "resolved to no socket addresses".to_string(),
+            })?;
+
+        let domain = match addr {
+            SocketAddr::V4(_) => Domain::IPV4,
+            SocketAddr::V6(_) => Domain::IPV6,
+        };
+        let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).map_err(|source| {
+            TransportError::BindFailed {
+                addr: listen_addr.to_string(),
+                source,
+            }
+        })?;
+        raw.set_nonblocking(true)
+            .map_err(|source| TransportError::BindFailed {
+                addr: listen_addr.to_string(),
+                source,
+            })?;
+        if let Some(size) = recv_buf_bytes {
+            let _ = raw.set_recv_buffer_size(size);
+        }
+        if let Some(size) = send_buf_bytes {
+            let _ = raw.set_send_buffer_size(size);
+        }
+        raw.bind(&addr.into())
+            .map_err(|source| TransportError::BindFailed {
+                addr: listen_addr.to_string(),
+                source,
+            })?;
+
+        let std_sock: std::net::UdpSocket = raw.into();
+        let socket =
+            UdpSocket::from_std(std_sock).map_err(|source| TransportError::BindFailed {
                 addr: listen_addr.to_string(),
                 source,
             })?;

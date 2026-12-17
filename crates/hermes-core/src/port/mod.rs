@@ -21,7 +21,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use hermes_net_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
 use hermes_net_transport::{Transport, UdpTransport};
-use tokio::sync::{mpsc, watch};
+#[cfg(unix)]
+use hermes_net_transport::UnixDatagramTransport;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::aois::OutboundQueuePolicy;
@@ -37,6 +39,150 @@ use crate::telemetry::{compute_link_advice, LinkAdvice, LinkMetrics};
 
 /// Default numeric scheduling priority assigned to [`SendOptions`] (`128` = neutral midpoint).
 pub const DEFAULT_SEND_PRIORITY: u8 = 128;
+
+/// Cooperative burst-pacing configuration for multi-fragment large tensor transmissions.
+///
+/// Inserting a brief pause after every `burst_fragments` datagrams prevents overflowing small
+/// OS default UDP receive buffers (e.g. Linux `rmem_default` ~ 208 KiB) when streaming large
+/// fragmented tensors (`68–272 KiB` per step). Set `fragment_pacing` to `None` on
+/// [`HermesPortConfig`] for unthrottled gigabit LAN, Unix IPC, or in-process streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentPacingConfig {
+    /// Number of consecutive fragments emitted before inserting [`Self::pace_delay`].
+    pub burst_fragments: usize,
+    /// Delay inserted between consecutive bursts of fragments.
+    pub pace_delay: Duration,
+}
+
+impl Default for FragmentPacingConfig {
+    fn default() -> Self {
+        Self {
+            burst_fragments: 24,
+            pace_delay: Duration::from_millis(1),
+        }
+    }
+}
+
+impl FragmentPacingConfig {
+    /// Creates a custom fragment burst-pacing policy.
+    pub fn new(burst_fragments: usize, pace_delay: Duration) -> Self {
+        Self {
+            burst_fragments: burst_fragments.max(1),
+            pace_delay,
+        }
+    }
+}
+
+/// Optional automatic forward-secret (PFS) session key rotation policy for long-lived peer links.
+///
+/// When enabled on [`HermesPortConfig`], the runtime silently re-handshakes using fresh ephemeral
+/// X25519 keypairs (reusing each peer's `handshake_task_id` to preserve asymmetric multi-task
+/// meshes without disrupting data-plane traffic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyRotationPolicy {
+    /// Maximum session age before initiating a silent forward-secret re-handshake.
+    pub max_session_age: Option<Duration>,
+    /// Maximum outbound encrypted frames (`send_seq`) per session before triggering re-keying.
+    pub max_packets_per_session: Option<u64>,
+}
+
+impl KeyRotationPolicy {
+    /// Creates a policy rotating session keys after `max_age`.
+    pub fn by_age(max_age: Duration) -> Self {
+        Self {
+            max_session_age: Some(max_age),
+            max_packets_per_session: None,
+        }
+    }
+
+    /// Creates a policy rotating session keys after `max_packets` outbound encrypted frames.
+    pub fn by_packets(max_packets: u64) -> Self {
+        Self {
+            max_session_age: None,
+            max_packets_per_session: Some(max_packets.max(1)),
+        }
+    }
+
+    /// Combines both session-age and packet-count rotation thresholds (whichever triggers first).
+    pub fn new(max_session_age: Option<Duration>, max_packets_per_session: Option<u64>) -> Self {
+        Self {
+            max_session_age,
+            max_packets_per_session: max_packets_per_session.map(|n| n.max(1)),
+        }
+    }
+
+    /// Returns `true` if at least one rotation threshold is configured.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.max_session_age.is_some() || self.max_packets_per_session.is_some()
+    }
+}
+
+/// Asynchronous lifecycle event emitted by [`HermesPort`] whenever peer membership, forward-secret
+/// session keys, semantic alignment profiles, or task subscriptions change.
+///
+/// Subscribe via [`HermesPort::subscribe_events`] or [`HermesSender::subscribe_events`]. When no
+/// subscribers are attached, event dispatch is short-circuited with zero allocation overhead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerEvent {
+    /// A new remote peer completed its initial authenticated X25519 + Ed25519 handshake.
+    Connected {
+        /// Authenticated 32-byte Ed25519 Node ID of the peer.
+        node_id: [u8; 32],
+        /// Remote transport address string.
+        peer_addr: String,
+        /// Semantic knowledge-base/codebook profile advertised by the peer (`None` for legacy).
+        semantic_profile: Option<SemanticProfile>,
+        /// Evaluated semantic alignment status relative to this port.
+        alignment: AlignmentStatus,
+    },
+    /// An already connected peer completed a forward-secret hot re-handshake (e.g. online
+    /// codebook evolution or automatic PFS key rotation).
+    Rehandshaken {
+        /// Authenticated 32-byte Ed25519 Node ID of the peer.
+        node_id: [u8; 32],
+        /// Remote transport address string.
+        peer_addr: String,
+        /// Latest semantic profile advertised by the peer.
+        semantic_profile: Option<SemanticProfile>,
+        /// Re-evaluated semantic alignment status.
+        alignment: AlignmentStatus,
+    },
+    /// A connected peer's semantic profile or alignment status changed.
+    ProfileUpdated {
+        /// Authenticated 32-byte Ed25519 Node ID of the peer.
+        node_id: [u8; 32],
+        /// Remote transport address string.
+        peer_addr: String,
+        /// Updated semantic profile advertised by the peer.
+        semantic_profile: Option<SemanticProfile>,
+        /// Updated semantic alignment status.
+        alignment: AlignmentStatus,
+    },
+    /// A connected peer's synchronized semantic `task_id` subscription table changed.
+    SubscriptionsChanged {
+        /// Authenticated 32-byte Ed25519 Node ID of the peer.
+        node_id: [u8; 32],
+        /// Sorted list of currently subscribed semantic task IDs.
+        subscribed_tasks: Vec<u32>,
+    },
+    /// A silent peer session was automatically evicted after exceeding `peer_timeout`.
+    EvictedTimeout {
+        /// Evicted peer's 32-byte Ed25519 Node ID.
+        node_id: [u8; 32],
+        /// Last known remote transport address string.
+        peer_addr: String,
+    },
+    /// A peer session was removed explicitly via `remove_peer` or rejected on alignment policy
+    /// re-evaluation.
+    Removed {
+        /// Removed peer's 32-byte Ed25519 Node ID.
+        node_id: [u8; 32],
+        /// Last known remote transport address string.
+        peer_addr: String,
+    },
+}
 
 /// Broadcast routing policy governing which authenticated peers receive outbound broadcast packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,6 +355,12 @@ pub struct HermesPortConfig {
     /// convergence retries, this prevents permanent routing blackholes when initial UDP sync
     /// frames are erased by wireless burst loss (e.g. `EP1_WLAN` / `EP3_GSM`).
     pub subscription_sync_interval: Option<Duration>,
+    /// Optional cooperative burst-pacing policy for large fragmented messages (default
+    /// `Some(FragmentPacingConfig { burst_fragments: 24, pace_delay: 1ms })`). Set to `None`
+    /// for unthrottled high-speed LAN, Unix IPC, or in-process transport streaming.
+    pub fragment_pacing: Option<FragmentPacingConfig>,
+    /// Optional automatic forward-secret session key rotation policy (default `None`).
+    pub key_rotation: Option<KeyRotationPolicy>,
 }
 
 impl HermesPortConfig {
@@ -235,6 +387,8 @@ impl HermesPortConfig {
             routing_policy: RoutingPolicy::default(),
             skip_misaligned_broadcast: false,
             subscription_sync_interval: Some(Duration::from_secs(2)),
+            fragment_pacing: Some(FragmentPacingConfig::default()),
+            key_rotation: None,
         }
     }
 
@@ -350,6 +504,20 @@ impl HermesPortConfig {
         self.subscription_sync_interval = interval;
         self
     }
+
+    /// Configures cooperative burst pacing for large fragmented tensors (`None` disables pacing
+    /// for unthrottled gigabit LAN, Unix IPC, or in-process transport throughput).
+    pub fn with_fragment_pacing(mut self, pacing: Option<FragmentPacingConfig>) -> Self {
+        self.fragment_pacing = pacing;
+        self
+    }
+
+    /// Configures optional automatic forward-secret session key rotation (`None` disables
+    /// periodic key rotation).
+    pub fn with_key_rotation(mut self, policy: Option<KeyRotationPolicy>) -> Self {
+        self.key_rotation = policy;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -374,6 +542,7 @@ pub(super) struct HermesPortStats {
     pub(super) control_frames_recv: AtomicU64,
     pub(super) peers_evicted_timeout: AtomicU64,
     pub(super) packets_skipped_routing: AtomicU64,
+    pub(super) key_rotations_completed: AtomicU64,
     pub(super) queue_backlog: AtomicUsize,
 }
 
@@ -419,6 +588,8 @@ pub struct HermesPortStatsSnapshot {
     pub peers_evicted_timeout: u64,
     /// Total per-peer broadcast replications skipped by `SubscriptionAware` or `skip_misaligned_broadcast`.
     pub packets_skipped_routing: u64,
+    /// Total forward-secret hot re-handshakes / key rotations completed on existing peer sessions.
+    pub key_rotations_completed: u64,
 }
 
 impl HermesPortStats {
@@ -443,6 +614,7 @@ impl HermesPortStats {
             control_frames_recv: self.control_frames_recv.load(Ordering::Relaxed),
             peers_evicted_timeout: self.peers_evicted_timeout.load(Ordering::Relaxed),
             packets_skipped_routing: self.packets_skipped_routing.load(Ordering::Relaxed),
+            key_rotations_completed: self.key_rotations_completed.load(Ordering::Relaxed),
         }
     }
 }
@@ -497,6 +669,7 @@ pub struct HermesSender {
     local_addr: String,
     compress_by_default: bool,
     cmd_tx: mpsc::Sender<RuntimeCommand>,
+    event_tx: broadcast::Sender<PeerEvent>,
     ready_count_rx: watch::Receiver<usize>,
     peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
     link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
@@ -639,6 +812,15 @@ impl HermesSender {
             .read()
             .map(|guard| guard.iter().map(PeerViewSlot::to_peer_info).collect())
             .unwrap_or_default()
+    }
+
+    /// Subscribes to asynchronous [`PeerEvent`] lifecycle notifications (connect, re-handshake,
+    /// profile update, subscription change, timeout eviction, removal).
+    ///
+    /// Multiple independent subscribers are supported; if no subscribers exist, event emission
+    /// incurs zero allocation overhead.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<PeerEvent> {
+        self.event_tx.subscribe()
     }
 
     /// Returns `true` if at least one forward-secret authenticated peer session is established.
@@ -879,6 +1061,36 @@ impl HermesPort {
         Self::spawn(transport, config)
     }
 
+    /// Convenience constructor binding an asynchronous [`UdpTransport`] with custom OS socket
+    /// receive/send buffer sizes (`SO_RCVBUF` / `SO_SNDBUF`) and an explicit [`HermesPortConfig`].
+    pub async fn bind_udp_with_buffers(
+        listen_addr: &str,
+        recv_buf_bytes: Option<usize>,
+        send_buf_bytes: Option<usize>,
+        config: HermesPortConfig,
+    ) -> HermesResult<Self> {
+        let transport =
+            UdpTransport::bind_with_buffers(listen_addr, recv_buf_bytes, send_buf_bytes).await?;
+        Self::spawn(transport, config)
+    }
+
+    /// Convenience constructor binding a low-latency co-located Unix Domain Datagram socket
+    /// (`AF_UNIX` `SOCK_DGRAM`) with fragment pacing disabled by default for maximum local IPC
+    /// throughput.
+    #[cfg(unix)]
+    pub fn bind_unix(
+        listen_path: impl AsRef<std::path::Path>,
+        task_id: u32,
+        peer_path: Option<String>,
+    ) -> HermesResult<Self> {
+        let transport = UnixDatagramTransport::bind(listen_path)?;
+        let mut config = HermesPortConfig::new(task_id).with_fragment_pacing(None);
+        if let Some(peer) = peer_path {
+            config = config.with_peer_addr(peer);
+        }
+        Self::spawn(transport, config)
+    }
+
     /// Spawns a [`HermesPort`] over any hot-pluggable [`Transport`] driver.
     pub fn spawn<T: Transport>(transport: T, config: HermesPortConfig) -> HermesResult<Self> {
         let local_addr = transport.local_addr()?;
@@ -890,6 +1102,7 @@ impl HermesPort {
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
         let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
         let (control_tx, control_rx) = mpsc::channel(capacity);
+        let (event_tx, _) = broadcast::channel(capacity.max(64));
         let (ready_count_tx, ready_count_rx) = watch::channel(0usize);
         let peer_list = Arc::new(RwLock::new(Vec::new()));
         let link_metrics = Arc::new(RwLock::new(Vec::new()));
@@ -902,6 +1115,7 @@ impl HermesPort {
             cmd_rx,
             inbound_tx,
             control_tx,
+            event_tx.clone(),
             ready_count_tx,
             Arc::clone(&peer_list),
             Arc::clone(&link_metrics),
@@ -915,6 +1129,7 @@ impl HermesPort {
             local_addr,
             compress_by_default,
             cmd_tx,
+            event_tx,
             ready_count_rx,
             peer_list,
             link_metrics,
@@ -1020,6 +1235,11 @@ impl HermesPort {
     /// Returns currently established authenticated peers.
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.sender.peers()
+    }
+
+    /// Subscribes to asynchronous [`PeerEvent`] lifecycle notifications.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<PeerEvent> {
+        self.sender.subscribe_events()
     }
 
     /// Returns `true` if at least one authenticated session is established.

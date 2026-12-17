@@ -8,14 +8,17 @@
 //!   ChaCha20-Poly1305 AEAD (`GuardedPacket<Plain>` -> `GuardedPacket<Encrypted>`), and 64-bit
 //!   sliding-window replay defense.
 //! - [`transport`] (`hermes-net-transport`): Async [`transport::Transport`] trait, Tokio
-//!   [`transport::UdpTransport`], [`transport::LossyTransport`], and seeded
+//!   [`transport::UdpTransport`] (with optional OS buffer sizing), co-located
+//!   `UnixDatagramTransport` *(Unix)*, cross-platform [`transport::LocalBus`] /
+//!   [`transport::InProcessTransport`], [`transport::LossyTransport`], and seeded
 //!   [`transport::ChannelSimTransport`] (Gilbert-Elliott + ResiGLC 3-state Markov presets).
 //! - [`core`] (`hermes-net-core`): Dynamic [`core::SemanticPacket`] binary envelope, LZ4 compression,
 //!   `FP16`/`QINT8`/prefix-truncation codecs, pure-Rust GF(2⁸) Prefix UEP-FEC, AoIS freshness
 //!   scheduling & semantic gating, encrypted cross-layer link telemetry, encrypted control-plane
 //!   multiplexing ([`core::ControlFrame`]), Ed25519-signed LAN peer discovery ([`core::LanDiscovery`]),
 //!   and the black-box multi-peer [`core::HermesPort`] runtime with subscription/alignment routing,
-//!   peer liveness eviction, and multi-level priority scheduling.
+//!   peer liveness eviction, event-driven [`core::PeerEvent`] streams, configurable fragment pacing,
+//!   optional PFS [`core::KeyRotationPolicy`], and multi-level priority scheduling.
 //!
 //! # Quick Start
 //!

@@ -19,6 +19,9 @@ Curated, paper-by-paper deep reading notes tracking frontier research in **Seman
 | 09 | **SPAT**: A Semantic Port-Aware Adaptive-Rate Transmission Protocol for Semantic Communication | arXiv (2026) | [2605.00897](https://arxiv.org/abs/2605.00897) | Semantic Transport Benchmarking (TCP/UDP/SITP) & Tail-Latency CDF | [09-spat-2605.00897.md](09-spat-2605.00897.md) |
 | 10 | **ComVLA**: Communication-Aware Split Inference for VLA Models in 6G-Connected Robotics | *IEEE GLOBECOM* (2026) | [2609.07838](https://arxiv.org/abs/2609.07838) | Embodied Robotics Split Inference, Token Pruning & INT8 Quantization | [10-comvla-2609.07838.md](10-comvla-2609.07838.md) |
 | 11 | **ISC3**: Integrated Sensing, Computing, Communication, and Control for Time-Sequence-Based Semantic Communications | arXiv / *IEEE TCOM* sub. (2025) | [2505.03127](https://arxiv.org/abs/2505.03127) | MARL Wireless Control, Event-Triggered Duty Cycle & Rx State Continuity | [11-isc3-2505.03127.md](11-isc3-2505.03127.md) |
+| 12 | **RQ-NAC**: Adaptive Semantic Communication with Residual Quantization for Resilient Vehicular Networks | arXiv / IEEE sub. (2026) | [2610.10886](https://arxiv.org/abs/2610.10886) | Decoupled Residual Quantization, Multicast Bottleneck & Deadline-Aware ABR | [12-rq-nac-2610.10886.md](12-rq-nac-2610.10886.md) |
+| 13 | **DA-AoM**: Drift-Aware Adaptive Semantic Codec Update Strategy for Dynamic Semantic Communications | arXiv / IEEE sub. (2026) | [2611.23722](https://arxiv.org/abs/2611.23722) | Feature-Space Drift Quantification & Optimal Codec-Update Pacing (DA-AoM) | [13-da-aom-2611.23722.md](13-da-aom-2611.23722.md) |
+| 14 | **ESC**: Implicit-Reasoning-Enabled Elastic Semantic Communications for AI-Agent Networks | arXiv / IEEE sub. (2026) | [2611.20399](https://arxiv.org/abs/2611.20399) | Vertical/Horizontal Capability Elasticity & Cross-Node Latent State Continuation | [14-esc-agent-2611.20399.md](14-esc-agent-2611.20399.md) |
 
 ## Note Structure Convention
 

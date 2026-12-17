@@ -104,8 +104,8 @@ pub use packet::{
     FLAG_TELEMETRY, HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
 };
 pub use port::{
-    HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender, PeerInfo, RoutingPolicy,
-    SendOptions, DEFAULT_SEND_PRIORITY,
+    FragmentPacingConfig, HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender,
+    KeyRotationPolicy, PeerEvent, PeerInfo, RoutingPolicy, SendOptions, DEFAULT_SEND_PRIORITY,
 };
 pub use quantize::{
     dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,

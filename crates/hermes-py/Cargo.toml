@@ -8,7 +8,7 @@ publish = false
 description = "PyO3 zero-copy Python bindings for Hermes-Net."
 
 [lib]
-name = "hermes_net"
+name = "_native"
 crate-type = ["cdylib"]
 doc = false
 

@@ -4,6 +4,7 @@
 #![allow(clippy::useless_conversion)]
 
 mod conversion;
+mod dlpack;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,19 +12,23 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermes_net_core::{
-    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryPolicy, FecConfig, HermesError,
-    HermesPort, HermesPortConfig, HermesSender, LanDiscovery, LanDiscoveryConfig,
-    OutboundQueuePolicy, RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile,
-    SendOptions, DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
+    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryPolicy, FecConfig,
+    FragmentPacingConfig, HermesError, HermesPort, HermesPortConfig, HermesSender,
+    KeyRotationPolicy, LanDiscovery, LanDiscoveryConfig, OutboundQueuePolicy, PeerEvent,
+    RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions,
+    DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
 };
 use hermes_net_guard::NodeIdentity;
+#[cfg(unix)]
+use hermes_net_transport::{strip_unix_prefix, UnixDatagramTransport};
 use hermes_net_transport::UdpTransport;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::conversion::{payload_to_py, py_tensor_to_f32_vec, py_tensor_to_latent};
+use crate::dlpack::DlpackTensor;
 
 /// Process-wide shared Tokio runtime so creating dozens of `PyHermesPort` agents in a single
 /// Python MARL process reuses one lightweight thread pool instead of spawning 2N OS threads.
@@ -192,7 +197,13 @@ impl PyHermesPort {
         routing_policy="broadcast",
         skip_misaligned_broadcast=false,
         peer_timeout_ms=None,
-        subscription_sync_interval_ms=Some(2000)
+        subscription_sync_interval_ms=Some(2000),
+        fragment_pacing_burst=Some(24),
+        fragment_pacing_delay_ms=1,
+        key_rotation_max_age_ms=None,
+        key_rotation_max_packets=None,
+        recv_buf_bytes=None,
+        send_buf_bytes=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -218,12 +229,40 @@ impl PyHermesPort {
         skip_misaligned_broadcast: bool,
         peer_timeout_ms: Option<u64>,
         subscription_sync_interval_ms: Option<u64>,
+        fragment_pacing_burst: Option<usize>,
+        fragment_pacing_delay_ms: u64,
+        key_rotation_max_age_ms: Option<u64>,
+        key_rotation_max_packets: Option<u64>,
+        recv_buf_bytes: Option<usize>,
+        send_buf_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
         let policy_enum = parse_alignment_policy(alignment_policy)?;
         let routing_enum = parse_routing_policy(routing_policy, true)?;
         let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
+
+        let is_unix = listen_addr.starts_with("unix://");
+        let pacing = match fragment_pacing_burst {
+            Some(burst) if burst > 0 && fragment_pacing_delay_ms > 0 && !is_unix => {
+                Some(FragmentPacingConfig::new(
+                    burst,
+                    Duration::from_millis(fragment_pacing_delay_ms),
+                ))
+            }
+            _ => None,
+        };
+
+        let key_rotation = if key_rotation_max_age_ms.is_some()
+            || key_rotation_max_packets.is_some()
+        {
+            Some(KeyRotationPolicy::new(
+                key_rotation_max_age_ms.map(Duration::from_millis),
+                key_rotation_max_packets,
+            ))
+        } else {
+            None
+        };
 
         let mut config = HermesPortConfig::new(task_id)
             .with_identity(identity.clone())
@@ -242,17 +281,26 @@ impl PyHermesPort {
             .with_peer_timeout(peer_timeout_ms.map(Duration::from_millis))
             .with_subscription_sync_interval(
                 subscription_sync_interval_ms.map(Duration::from_millis),
-            );
+            )
+            .with_fragment_pacing(pacing)
+            .with_key_rotation(key_rotation);
 
         if let Some(prefix_ratio) = fec_prefix_ratio {
             config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
         }
 
+        let normalize_peer = |addr: String| -> String {
+            #[cfg(unix)]
+            if is_unix {
+                return strip_unix_prefix(&addr).to_string();
+            }
+            addr
+        };
         if let Some(peer) = peer_addr {
-            config = config.with_peer_addr(peer);
+            config = config.with_peer_addr(normalize_peer(peer));
         }
         if let Some(peers) = peer_addrs {
-            config = config.with_peer_addrs(peers);
+            config = config.with_peer_addrs(peers.into_iter().map(normalize_peer));
         }
 
         let assembly_timeout = Duration::from_millis(assembly_timeout_ms);
@@ -267,9 +315,29 @@ impl PyHermesPort {
 
         let mut port = rt
             .block_on(async {
-                let transport = UdpTransport::bind(listen_addr)
-                    .await
-                    .map_err(HermesError::from)?;
+                if is_unix {
+                    #[cfg(unix)]
+                    {
+                        let transport = UnixDatagramTransport::bind(listen_addr)
+                            .map_err(HermesError::from)?;
+                        return HermesPort::spawn(transport, config);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Err(HermesError::MalformedPacket(
+                            "unix:// transport is only supported on Unix platforms".to_string(),
+                        ));
+                    }
+                }
+                let transport = if recv_buf_bytes.is_some() || send_buf_bytes.is_some() {
+                    UdpTransport::bind_with_buffers(listen_addr, recv_buf_bytes, send_buf_bytes)
+                        .await
+                        .map_err(HermesError::from)?
+                } else {
+                    UdpTransport::bind(listen_addr)
+                        .await
+                        .map_err(HermesError::from)?
+                };
                 HermesPort::spawn(transport, config)
             })
             .map_err(map_hermes_err)?;
@@ -784,13 +852,23 @@ impl PyHermesPort {
         .map_err(map_hermes_err)
     }
 
+    /// Subscribes to asynchronous peer lifecycle events (`connected`, `rehandshaken`,
+    /// `profile_updated`, `subscriptions_changed`, `evicted_timeout`, `removed`).
+    pub fn subscribe_events(&self) -> PyPeerEventStream {
+        PyPeerEventStream {
+            rx: Arc::new(tokio::sync::Mutex::new(self.sender.subscribe_events())),
+        }
+    }
+
     /// Waits for the next authenticated & decrypted semantic packet (releasing the GIL while waiting)
-    /// and returns a NumPy `ndarray` (auto-dequantizing FP16/QINT8 to float32), `list[int]`, or `bytes`.
-    #[pyo3(signature = (timeout_ms=None))]
+    /// and returns a NumPy `ndarray` (default) or zero-copy [`DlpackTensor`] (`as_dlpack=True`),
+    /// `list[int]`, or `bytes`.
+    #[pyo3(signature = (timeout_ms=None, as_dlpack=false))]
     pub fn recv_tensor<'py>(
         &self,
         py: Python<'py>,
         timeout_ms: Option<u64>,
+        as_dlpack: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let rt = shared_runtime()?;
         let receiver = Arc::clone(&self.receiver);
@@ -806,7 +884,43 @@ impl PyHermesPort {
             })
             .map_err(map_hermes_err)?;
 
-        payload_to_py(py, packet.payload)
+        payload_to_py(py, packet.payload, as_dlpack)
+    }
+
+    /// Waits for the next authenticated & decrypted semantic packet (releasing the GIL while waiting)
+    /// and returns a dict with header metadata (`source_node`, `task_id`, `sequence_id`,
+    /// `timestamp_ms`, `flags`) alongside the decoded `payload` (NumPy `ndarray` or zero-copy
+    /// [`DlpackTensor`] when `as_dlpack=True`).
+    #[pyo3(signature = (timeout_ms=None, as_dlpack=false))]
+    pub fn recv_packet<'py>(
+        &self,
+        py: Python<'py>,
+        timeout_ms: Option<u64>,
+        as_dlpack: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rt = shared_runtime()?;
+        let receiver = Arc::clone(&self.receiver);
+        let packet = py
+            .allow_threads(|| {
+                rt.block_on(async move {
+                    let mut guard = receiver.lock().await;
+                    match timeout_ms {
+                        Some(ms) => guard.recv_timeout(Duration::from_millis(ms)).await,
+                        None => guard.recv().await.ok_or(HermesError::ChannelClosed),
+                    }
+                })
+            })
+            .map_err(map_hermes_err)?;
+
+        let payload = payload_to_py(py, packet.payload, as_dlpack)?;
+        let d = PyDict::new_bound(py);
+        d.set_item("source_node", PyBytes::new_bound(py, &packet.header.source_node))?;
+        d.set_item("task_id", packet.header.task_id)?;
+        d.set_item("sequence_id", packet.header.sequence_id)?;
+        d.set_item("timestamp_ms", packet.header.timestamp_ms)?;
+        d.set_item("flags", packet.header.flags)?;
+        d.set_item("payload", payload)?;
+        Ok(d)
     }
 
     /// Returns a list of per-peer real-time network telemetry dicts (EWMA RTT, jitter, loss, backlog).
@@ -867,7 +981,137 @@ impl PyHermesPort {
         dict.set_item("control_frames_recv", snap.control_frames_recv)?;
         dict.set_item("peers_evicted_timeout", snap.peers_evicted_timeout)?;
         dict.set_item("packets_skipped_routing", snap.packets_skipped_routing)?;
+        dict.set_item("key_rotations_completed", snap.key_rotations_completed)?;
         Ok(dict)
+    }
+}
+
+fn peer_event_to_py<'py>(py: Python<'py>, event: PeerEvent) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    match event {
+        PeerEvent::Connected {
+            node_id,
+            peer_addr,
+            semantic_profile,
+            alignment,
+        } => {
+            d.set_item("kind", "connected")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("peer_addr", peer_addr)?;
+            d.set_item("semantic_profile", profile_to_py_dict(py, semantic_profile)?)?;
+            d.set_item("alignment", alignment_status_str(alignment))?;
+        }
+        PeerEvent::Rehandshaken {
+            node_id,
+            peer_addr,
+            semantic_profile,
+            alignment,
+        } => {
+            d.set_item("kind", "rehandshaken")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("peer_addr", peer_addr)?;
+            d.set_item("semantic_profile", profile_to_py_dict(py, semantic_profile)?)?;
+            d.set_item("alignment", alignment_status_str(alignment))?;
+        }
+        PeerEvent::ProfileUpdated {
+            node_id,
+            peer_addr,
+            semantic_profile,
+            alignment,
+        } => {
+            d.set_item("kind", "profile_updated")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("peer_addr", peer_addr)?;
+            d.set_item("semantic_profile", profile_to_py_dict(py, semantic_profile)?)?;
+            d.set_item("alignment", alignment_status_str(alignment))?;
+        }
+        PeerEvent::SubscriptionsChanged {
+            node_id,
+            subscribed_tasks,
+        } => {
+            d.set_item("kind", "subscriptions_changed")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("subscribed_tasks", subscribed_tasks)?;
+        }
+        PeerEvent::EvictedTimeout { node_id, peer_addr } => {
+            d.set_item("kind", "evicted_timeout")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("peer_addr", peer_addr)?;
+        }
+        PeerEvent::Removed { node_id, peer_addr } => {
+            d.set_item("kind", "removed")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("peer_addr", peer_addr)?;
+        }
+        _ => {
+            d.set_item("kind", "unknown")?;
+        }
+    }
+    Ok(d)
+}
+
+/// Event-driven subscription stream of [`PeerEvent`] notifications returned by
+/// `PyHermesPort.subscribe_events()`.
+#[pyclass(name = "PyPeerEventStream")]
+pub struct PyPeerEventStream {
+    rx: Arc<tokio::sync::Mutex<broadcast::Receiver<PeerEvent>>>,
+}
+
+#[pymethods]
+impl PyPeerEventStream {
+    /// Waits for the next lifecycle event (releasing the GIL while waiting) and returns a dict.
+    #[pyo3(signature = (timeout_ms=None))]
+    pub fn recv<'py>(
+        &self,
+        py: Python<'py>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rt = shared_runtime()?;
+        let rx = Arc::clone(&self.rx);
+        let event = py
+            .allow_threads(|| {
+                rt.block_on(async move {
+                    let mut guard = rx.lock().await;
+                    let fut = async {
+                        loop {
+                            match guard.recv().await {
+                                Ok(ev) => return Ok(ev),
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    return Err(HermesError::ChannelClosed)
+                                }
+                            }
+                        }
+                    };
+                    match timeout_ms {
+                        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), fut)
+                            .await
+                            .map_err(|_| HermesError::Timeout)?,
+                        None => fut.await,
+                    }
+                })
+            })
+            .map_err(map_hermes_err)?;
+
+        peer_event_to_py(py, event)
+    }
+
+    /// Non-blocking poll for the next lifecycle event; returns `None` when no event is queued.
+    pub fn try_recv<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let mut guard = self
+            .rx
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("PyPeerEventStream is currently locked"))?;
+        loop {
+            match guard.try_recv() {
+                Ok(ev) => return Ok(Some(peer_event_to_py(py, ev)?)),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => return Ok(None),
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    return Err(PyRuntimeError::new_err("event stream closed"))
+                }
+            }
+        }
     }
 }
 
@@ -1077,10 +1321,12 @@ impl PyLanDiscovery {
 }
 
 #[pymodule]
-fn hermes_net(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHermesPort>()?;
     m.add_class::<PySemanticGate>()?;
     m.add_class::<PyLanDiscovery>()?;
+    m.add_class::<DlpackTensor>()?;
+    m.add_class::<PyPeerEventStream>()?;
     m.add_function(wrap_pyfunction!(compute_kb_hash, m)?)?;
     Ok(())
 }

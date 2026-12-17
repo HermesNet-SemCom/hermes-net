@@ -23,7 +23,7 @@ use hermes_net_guard::{
     HANDSHAKE_MSG_LEN,
 };
 use hermes_net_transport::Transport;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
@@ -40,8 +40,8 @@ use crate::packet::{
 };
 use crate::port::scheduler::OutboundScheduler;
 use crate::port::{
-    HermesPortConfig, HermesPortStats, OutboundRequest, PeerViewSlot, RoutingPolicy,
-    RuntimeCommand, SendTarget,
+    FragmentPacingConfig, HermesPortConfig, HermesPortStats, OutboundRequest, PeerEvent,
+    PeerViewSlot, RoutingPolicy, RuntimeCommand, SendTarget,
 };
 use crate::telemetry::{LinkMetrics, PeerTelemetryTracker, TelemetryFrame};
 use crate::HermesError;
@@ -90,6 +90,7 @@ struct PeerSession {
     peer_ephemeral_pubkey: [u8; 32],
     peer_handshake_timestamp_ms: u64,
     established_at_ms: u64,
+    established_instant: Instant,
     last_seen_ms: Arc<AtomicU64>,
     last_reply_sent_at: Instant,
     semantic_profile: Option<SemanticProfile>,
@@ -340,6 +341,7 @@ async fn run_wire_writer<T: Transport>(
     transport: Arc<T>,
     mut ctrl_rx: mpsc::Receiver<WireFrame>,
     mut data_rx: mpsc::Receiver<WireBatch>,
+    fragment_pacing: Option<FragmentPacingConfig>,
     stats: Arc<HermesPortStats>,
 ) {
     loop {
@@ -357,23 +359,19 @@ async fn run_wire_writer<T: Transport>(
                         emit_wire_frame(transport.as_ref(), frame, &stats).await;
                     }
                     Some(WireBatch::Many(frames)) => {
-                        // Cooperatively pace very large fragmented bursts (> 24 fragments, ~28 KiB)
-                        // so Linux kernel default UDP receive buffers (`rmem_default` ~ 208 KiB)
-                        // and single-threaded async runtimes can drain datagrams without drops.
-                        const FRAGMENT_BURST_PACE_INTERVAL: usize = 24;
                         let total = frames.len();
-                        let should_pace = total > FRAGMENT_BURST_PACE_INTERVAL;
+                        let pacing = fragment_pacing
+                            .filter(|p| p.burst_fragments > 0 && !p.pace_delay.is_zero() && total > p.burst_fragments);
                         for (idx, frame) in frames.into_iter().enumerate() {
                             // Interleave at most one urgent control frame per fragment (no starvation).
                             if let Ok(ctrl) = ctrl_rx.try_recv() {
                                 emit_wire_frame(transport.as_ref(), ctrl, &stats).await;
                             }
                             emit_wire_frame(transport.as_ref(), frame, &stats).await;
-                            if should_pace
-                                && (idx + 1) % FRAGMENT_BURST_PACE_INTERVAL == 0
-                                && idx + 1 < total
-                            {
-                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            if let Some(p) = pacing {
+                                if (idx + 1) % p.burst_fragments == 0 && idx + 1 < total {
+                                    tokio::time::sleep(p.pace_delay).await;
+                                }
                             }
                         }
                     }
@@ -401,6 +399,7 @@ pub(super) struct PortDriver<T: Transport> {
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     inbound_tx: mpsc::Sender<SemanticPacket>,
     control_tx: mpsc::Sender<ControlMessage>,
+    event_tx: broadcast::Sender<PeerEvent>,
     ready_count_tx: watch::Sender<usize>,
     peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
     link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
@@ -416,6 +415,7 @@ impl<T: Transport> PortDriver<T> {
         cmd_rx: mpsc::Receiver<RuntimeCommand>,
         inbound_tx: mpsc::Sender<SemanticPacket>,
         control_tx: mpsc::Sender<ControlMessage>,
+        event_tx: broadcast::Sender<PeerEvent>,
         ready_count_tx: watch::Sender<usize>,
         peer_list: Arc<RwLock<Vec<PeerViewSlot>>>,
         link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
@@ -438,6 +438,7 @@ impl<T: Transport> PortDriver<T> {
             Arc::clone(&transport),
             ctrl_wire_rx,
             data_wire_rx,
+            config.fragment_pacing,
             Arc::clone(&stats),
         ));
 
@@ -456,6 +457,7 @@ impl<T: Transport> PortDriver<T> {
             cmd_rx,
             inbound_tx,
             control_tx,
+            event_tx,
             ready_count_tx,
             peer_list,
             link_metrics,
@@ -541,6 +543,23 @@ impl<T: Transport> PortDriver<T> {
         );
         sub_sync_periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Optional automatic PFS session key rotation timer.
+        let key_rotation_enabled = self
+            .config
+            .key_rotation
+            .is_some_and(|p| p.is_enabled());
+        let key_rotation_dur = self
+            .config
+            .key_rotation
+            .and_then(|p| p.max_session_age)
+            .map(|age| (age / 4).clamp(Duration::from_millis(20), Duration::from_secs(5)))
+            .unwrap_or(Duration::from_millis(250));
+        let mut key_rotation_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + key_rotation_dur,
+            key_rotation_dur,
+        );
+        key_rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             let has_pending_dials = !self.pending_dials.is_empty();
             let has_inflight_fragments =
@@ -604,7 +623,56 @@ impl<T: Transport> PortDriver<T> {
                 _ = sub_sync_periodic_tick.tick(), if sub_sync_periodic_enabled && has_active_peers => {
                     self.broadcast_subscription_sync(false);
                 }
+
+                _ = key_rotation_tick.tick(), if key_rotation_enabled && has_active_peers => {
+                    self.maybe_trigger_key_rotations();
+                }
             }
+        }
+    }
+
+    #[inline]
+    fn emit_event(&self, event: PeerEvent) {
+        if self.event_tx.receiver_count() > 0 {
+            let _ = self.event_tx.send(event);
+        }
+    }
+
+    fn maybe_trigger_key_rotations(&mut self) {
+        let Some(policy) = self.config.key_rotation else {
+            return;
+        };
+        if !policy.is_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let mut to_rotate: Vec<(String, u32)> = Vec::new();
+        for peer in self.peers.values() {
+            if self.pending_dials.contains_key(&peer.peer_addr) {
+                continue;
+            }
+            let is_initiator = (self.my_node_id, self.local_addr.as_str())
+                > (peer.peer_node_id, peer.peer_addr.as_str());
+            let age_exceeded = policy.max_session_age.is_some_and(|max_age| {
+                let threshold = if is_initiator {
+                    max_age
+                } else {
+                    // Responder fallback avoids dual-dial collisions when both sides enable
+                    // rotation while still rotating if only the responder enabled it.
+                    max_age + (max_age / 4).max(Duration::from_millis(50))
+                };
+                now.saturating_duration_since(peer.established_instant) >= threshold
+            });
+            let packets_exceeded = policy
+                .max_packets_per_session
+                .is_some_and(|max_pkts| peer.send_seq > max_pkts);
+            if age_exceeded || packets_exceeded {
+                to_rotate.push((peer.peer_addr.clone(), peer.handshake_task_id));
+            }
+        }
+        for (addr, task_id) in to_rotate {
+            debug!(peer = %addr, task_id, "initiating silent PFS session key rotation");
+            self.start_dial_with_task(addr, task_id);
         }
     }
 
@@ -679,21 +747,37 @@ impl<T: Transport> PortDriver<T> {
         // Immediately re-evaluate alignment on active sessions against our updated profile.
         let local_profile = self.config.semantic_profile;
         let policy = self.config.alignment_policy;
-        let mut evicted = false;
+        let mut evicted_events: Vec<PeerEvent> = Vec::new();
+        let mut updated_events: Vec<PeerEvent> = Vec::new();
         self.peers.retain(|_, peer| {
             let status =
                 AlignmentStatus::evaluate(local_profile.as_ref(), peer.semantic_profile.as_ref());
+            let prev_alignment = peer.alignment;
             peer.alignment = status;
             if !policy.allows(status) {
-                evicted = true;
+                evicted_events.push(PeerEvent::Removed {
+                    node_id: peer.peer_node_id,
+                    peer_addr: peer.peer_addr.clone(),
+                });
                 false
             } else {
+                if status != prev_alignment {
+                    updated_events.push(PeerEvent::ProfileUpdated {
+                        node_id: peer.peer_node_id,
+                        peer_addr: peer.peer_addr.clone(),
+                        semantic_profile: peer.semantic_profile,
+                        alignment: status,
+                    });
+                }
                 true
             }
         });
-        if evicted || !self.peers.is_empty() {
+        if !evicted_events.is_empty() || !self.peers.is_empty() {
             self.sync_peer_view();
             self.sync_link_metrics();
+        }
+        for ev in evicted_events.into_iter().chain(updated_events) {
+            self.emit_event(ev);
         }
 
         for (addr, task_id) in target_dials {
@@ -709,6 +793,10 @@ impl<T: Transport> PortDriver<T> {
                     self.pending_dials.remove(&removed.peer_addr);
                     self.sync_peer_view();
                     self.sync_link_metrics();
+                    self.emit_event(PeerEvent::Removed {
+                        node_id,
+                        peer_addr: removed.peer_addr,
+                    });
                 }
             }
             RuntimeCommand::SubscribeTask(tid) => {
@@ -856,9 +944,13 @@ impl<T: Transport> PortDriver<T> {
                 policy = ?self.config.alignment_policy,
                 "rejected peer handshake due to semantic alignment policy"
             );
-            if self.peers.remove(&header.source_node).is_some() {
+            if let Some(removed) = self.peers.remove(&header.source_node) {
                 self.sync_peer_view();
                 self.sync_link_metrics();
+                self.emit_event(PeerEvent::Removed {
+                    node_id: removed.peer_node_id,
+                    peer_addr: removed.peer_addr,
+                });
             }
             return;
         }
@@ -869,9 +961,9 @@ impl<T: Transport> PortDriver<T> {
         if let Some(active) = self.peers.get_mut(&header.source_node) {
             if active.peer_ephemeral_pubkey == signed_msg.ephemeral_pubkey {
                 active.last_seen_ms.store(now, Ordering::Relaxed);
-                let changed = active.peer_addr != src_addr
-                    || active.semantic_profile != signed_msg.semantic_profile
+                let profile_changed = active.semantic_profile != signed_msg.semantic_profile
                     || active.alignment != alignment;
+                let changed = active.peer_addr != src_addr || profile_changed;
                 if changed {
                     active.peer_addr = src_addr.to_string();
                     active.semantic_profile = signed_msg.semantic_profile;
@@ -897,6 +989,14 @@ impl<T: Transport> PortDriver<T> {
                 }
                 if changed {
                     self.sync_peer_view();
+                }
+                if profile_changed {
+                    self.emit_event(PeerEvent::ProfileUpdated {
+                        node_id: header.source_node,
+                        peer_addr: src_addr.to_string(),
+                        semantic_profile: signed_msg.semantic_profile,
+                        alignment,
+                    });
                 }
                 return;
             }
@@ -950,9 +1050,22 @@ impl<T: Transport> PortDriver<T> {
             });
         }
 
-        let (prev_subscribed, prev_handshake_task_id) = match self.peers.get(&header.source_node) {
-            Some(p) => (p.subscribed_tasks.clone(), Some(p.handshake_task_id)),
-            None => (None, None),
+        let prev_state = self.peers.get(&header.source_node).map(|p| {
+            (
+                p.subscribed_tasks.clone(),
+                p.handshake_task_id,
+                p.semantic_profile,
+                p.alignment,
+            )
+        });
+        let was_rehandshake = prev_state.is_some();
+        let (prev_subscribed, prev_handshake_task_id, prev_profile_changed) = match prev_state {
+            Some((subs, htid, prev_prof, prev_align)) => (
+                subs,
+                Some(htid),
+                prev_prof != signed_msg.semantic_profile || prev_align != alignment,
+            ),
+            None => (None, None, false),
         };
         let handshake_task_id = if self.subscribed_tasks.contains(&header.task_id) {
             header.task_id
@@ -960,14 +1073,16 @@ impl<T: Transport> PortDriver<T> {
             prev_handshake_task_id.unwrap_or(header.task_id)
         };
 
+        let established_instant = Instant::now();
         let session = PeerSession {
             peer_addr: src_addr.to_string(),
             peer_node_id: header.source_node,
             peer_ephemeral_pubkey: signed_msg.ephemeral_pubkey,
             peer_handshake_timestamp_ms: header.timestamp_ms,
             established_at_ms: now,
+            established_instant,
             last_seen_ms: Arc::new(AtomicU64::new(now)),
-            last_reply_sent_at: Instant::now(),
+            last_reply_sent_at: established_instant,
             semantic_profile: signed_msg.semantic_profile,
             alignment,
             subscribed_tasks: prev_subscribed,
@@ -987,8 +1102,36 @@ impl<T: Transport> PortDriver<T> {
         self.stats
             .handshakes_completed
             .fetch_add(1, Ordering::Relaxed);
+        if was_rehandshake {
+            self.stats
+                .key_rotations_completed
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.sync_peer_view();
         self.sync_link_metrics();
+        if was_rehandshake {
+            self.emit_event(PeerEvent::Rehandshaken {
+                node_id: header.source_node,
+                peer_addr: src_addr.to_string(),
+                semantic_profile: signed_msg.semantic_profile,
+                alignment,
+            });
+            if prev_profile_changed {
+                self.emit_event(PeerEvent::ProfileUpdated {
+                    node_id: header.source_node,
+                    peer_addr: src_addr.to_string(),
+                    semantic_profile: signed_msg.semantic_profile,
+                    alignment,
+                });
+            }
+        } else {
+            self.emit_event(PeerEvent::Connected {
+                node_id: header.source_node,
+                peer_addr: src_addr.to_string(),
+                semantic_profile: signed_msg.semantic_profile,
+                alignment,
+            });
+        }
         self.send_subscription_sync_to(header.source_node);
         debug!(
             src_addr,
@@ -1096,12 +1239,20 @@ impl<T: Transport> PortDriver<T> {
 
         match frame {
             ControlFrame::SubscriptionSync { task_ids } => {
+                let mut changed_tasks: Option<Vec<u32>> = None;
                 if let Some(peer) = self.peers.get_mut(&verified_header.source_node) {
                     let next: HashSet<u32> = task_ids.into_iter().collect();
                     if peer.subscribed_tasks.as_ref() != Some(&next) {
                         peer.subscribed_tasks = Some(next);
-                        self.sync_peer_view();
+                        changed_tasks = Some(peer.sorted_subscribed_tasks());
                     }
+                }
+                if let Some(subscribed_tasks) = changed_tasks {
+                    self.sync_peer_view();
+                    self.emit_event(PeerEvent::SubscriptionsChanged {
+                        node_id: verified_header.source_node,
+                        subscribed_tasks,
+                    });
                 }
             }
             ControlFrame::PeerHeartbeat { .. } => {
@@ -1393,16 +1544,16 @@ impl<T: Transport> PortDriver<T> {
         let now = now_ms();
         let now_inst = Instant::now();
         let before = self.peers.len();
-        let mut evicted_addrs = Vec::new();
+        let mut evicted_peers: Vec<([u8; 32], String)> = Vec::new();
         self.peers.retain(|_, peer| {
             let last = peer.last_seen_ms.load(Ordering::Relaxed);
             let alive = now.saturating_sub(last) <= timeout_ms;
             if !alive {
-                evicted_addrs.push(peer.peer_addr.clone());
+                evicted_peers.push((peer.peer_node_id, peer.peer_addr.clone()));
             }
             alive
         });
-        for addr in &evicted_addrs {
+        for (_, addr) in &evicted_peers {
             self.pending_dials.remove(addr);
         }
         self.pending_dials.retain(|addr, pending| {
@@ -1419,6 +1570,9 @@ impl<T: Transport> PortDriver<T> {
                 .fetch_add(evicted as u64, Ordering::Relaxed);
             self.sync_peer_view();
             self.sync_link_metrics();
+            for (node_id, peer_addr) in evicted_peers {
+                self.emit_event(PeerEvent::EvictedTimeout { node_id, peer_addr });
+            }
             debug!(evicted, remaining = self.peers.len(), "evicted timed-out peers");
         }
     }
@@ -1619,6 +1773,14 @@ impl<T: Transport> PortDriver<T> {
 
         if let Some(batch) = batch {
             permit.send(batch);
+            if self
+                .config
+                .key_rotation
+                .and_then(|p| p.max_packets_per_session)
+                .is_some()
+            {
+                self.maybe_trigger_key_rotations();
+            }
         }
     }
 

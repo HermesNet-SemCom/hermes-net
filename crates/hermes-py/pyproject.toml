@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "hermes-net"
-version = "0.5.2"
+version = "0.6.0"
 description = "A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems and edge intelligence."
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.21"]
@@ -19,6 +19,7 @@ classifiers = [
 ]
 
 [tool.maturin]
-module-name = "hermes_net"
+python-source = "python"
+module-name = "hermes_net._native"
 features = ["extension-module"]
 bindings = "pyo3"
