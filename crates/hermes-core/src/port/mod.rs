@@ -20,9 +20,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermes_net_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
-use hermes_net_transport::{Transport, UdpTransport};
+use hermes_net_transport::{
+    RelayTransport, RelayTransportConfig, Transport, UdpTransport,
+};
 #[cfg(unix)]
-use hermes_net_transport::UnixDatagramTransport;
+use hermes_net_transport::{ShmTransport, UnixDatagramTransport};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -30,12 +32,15 @@ use crate::aois::OutboundQueuePolicy;
 use crate::control::{ControlMessage, MAX_OPAQUE_CONTROL_PAYLOAD};
 use crate::error::{HermesError, HermesResult};
 use crate::fec::FecConfig;
-use crate::fragment::{DeliveryPolicy, DEFAULT_MAX_FRAGMENT_PAYLOAD};
+use crate::fragment::{DeliveryPolicy, ReassembledPacket, DEFAULT_MAX_FRAGMENT_PAYLOAD};
 use crate::packet::{
     SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_CRITICAL_CONTROL,
 };
 use crate::port::driver::PortDriver;
-use crate::telemetry::{compute_link_advice, LinkAdvice, LinkMetrics};
+use crate::telemetry::{
+    compute_link_advice_with_config, compute_multicast_link_advice, LinkAdvice, LinkMetrics,
+    QueueAwareAbrConfig,
+};
 
 /// Default numeric scheduling priority assigned to [`SendOptions`] (`128` = neutral midpoint).
 pub const DEFAULT_SEND_PRIORITY: u8 = 128;
@@ -182,6 +187,113 @@ pub enum PeerEvent {
         /// Last known remote transport address string.
         peer_addr: String,
     },
+    /// An already authenticated peer seamlessly migrated to a new transport source address
+    /// (e.g. Wi-Fi to 5G mobility, NAT port rebinding, or relay-to-direct P2P upgrade).
+    ///
+    /// Emitted strictly *after* ChaCha20-Poly1305 AEAD and sliding-window replay verification pass.
+    AddressMigrated {
+        /// Authenticated 32-byte Ed25519 Node ID of the peer.
+        node_id: [u8; 32],
+        /// Previous transport address string.
+        old_addr: String,
+        /// Newly authenticated transport address string.
+        new_addr: String,
+    },
+}
+
+/// Receiver-side erasure, prefix-boundary, and FEC recovery metadata accompanying a delivered
+/// [`SemanticPacket`].
+///
+/// Inspired by **LGSemCom** (*arXiv:2609.06989*) and **SkillCom** (*arXiv:2605.02333*), this
+/// zero-wire-cost metadata allows neural decoders to apply erasure-aware weighting or localized
+/// repair over partially delivered `LatentTensor` payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeliveryMeta {
+    /// `true` if delivered via [`DeliveryPolicy::PrefixPartial`] with zero-filled trailing chunks.
+    pub is_partial: bool,
+    /// Exact byte length of the intact contiguous leading prefix in the serialized payload.
+    pub received_prefix_bytes: usize,
+    /// Total serialized payload byte length expected by the sender.
+    pub total_payload_bytes: usize,
+    /// Total number of distinct fragments available at delivery (received + FEC recovered).
+    pub received_fragments: u16,
+    /// Total number of fragments transmitted (`1` for non-fragmented single-datagram packets).
+    pub total_fragments: u16,
+    /// Length of the intact contiguous leading fragment prefix (`0..k`).
+    pub contiguous_prefix_fragments: u16,
+    /// Number of missing leading fragments reconstructed zero-RTT via Prefix UEP-FEC.
+    pub fec_recovered_fragments: u16,
+    /// Sorted indices of fragments missing at delivery time (empty when complete).
+    pub missing_fragment_indices: Vec<u16>,
+}
+
+impl DeliveryMeta {
+    /// Creates metadata for a complete, single-datagram (non-fragmented) packet.
+    pub fn complete_single(payload_bytes: usize) -> Self {
+        Self {
+            is_partial: false,
+            received_prefix_bytes: payload_bytes,
+            total_payload_bytes: payload_bytes,
+            received_fragments: 1,
+            total_fragments: 1,
+            contiguous_prefix_fragments: 1,
+            fec_recovered_fragments: 0,
+            missing_fragment_indices: Vec::new(),
+        }
+    }
+
+    /// Creates metadata from a [`ReassembledPacket`] emitted by [`crate::ReassemblyBuffer`].
+    pub fn from_reassembled(r: &ReassembledPacket) -> Self {
+        Self {
+            is_partial: r.is_partial,
+            received_prefix_bytes: r.received_prefix_bytes,
+            total_payload_bytes: r.total_payload_bytes,
+            received_fragments: r.received_fragments,
+            total_fragments: r.total_fragments,
+            contiguous_prefix_fragments: r.contiguous_prefix_fragments,
+            fec_recovered_fragments: r.fec_recovered_fragments,
+            missing_fragment_indices: r.missing_fragment_indices.clone(),
+        }
+    }
+
+    /// Fraction in `[0.0, 1.0]` of payload bytes covered by the intact leading contiguous prefix.
+    pub fn received_prefix_ratio(&self) -> f32 {
+        if self.total_payload_bytes == 0 {
+            1.0
+        } else {
+            (self.received_prefix_bytes as f32 / self.total_payload_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Authenticated [`SemanticPacket`] bundled with its receiver-side erasure & FEC [`DeliveryMeta`].
+#[derive(Debug, Clone)]
+pub struct ReceivedPacket {
+    /// Decrypted and authenticated semantic packet.
+    pub packet: SemanticPacket,
+    /// Erasure, prefix-boundary, and FEC recovery metadata.
+    pub meta: DeliveryMeta,
+}
+
+impl ReceivedPacket {
+    /// Moves a [`ReassembledPacket`] into a [`ReceivedPacket`] without cloning
+    /// `missing_fragment_indices`.
+    pub fn from_reassembled(r: ReassembledPacket) -> Self {
+        Self {
+            packet: r.packet,
+            meta: DeliveryMeta {
+                is_partial: r.is_partial,
+                received_prefix_bytes: r.received_prefix_bytes,
+                total_payload_bytes: r.total_payload_bytes,
+                received_fragments: r.received_fragments,
+                total_fragments: r.total_fragments,
+                contiguous_prefix_fragments: r.contiguous_prefix_fragments,
+                fec_recovered_fragments: r.fec_recovered_fragments,
+                missing_fragment_indices: r.missing_fragment_indices,
+            },
+        }
+    }
 }
 
 /// Broadcast routing policy governing which authenticated peers receive outbound broadcast packets.
@@ -361,6 +473,9 @@ pub struct HermesPortConfig {
     pub fragment_pacing: Option<FragmentPacingConfig>,
     /// Optional automatic forward-secret session key rotation policy (default `None`).
     pub key_rotation: Option<KeyRotationPolicy>,
+    /// Queue- and congestion-aware Semantic ABR thresholds used by `link_advice()` and
+    /// `multicast_link_advice()` (defaults to [`QueueAwareAbrConfig::default`]).
+    pub abr_config: QueueAwareAbrConfig,
 }
 
 impl HermesPortConfig {
@@ -389,6 +504,7 @@ impl HermesPortConfig {
             subscription_sync_interval: Some(Duration::from_secs(2)),
             fragment_pacing: Some(FragmentPacingConfig::default()),
             key_rotation: None,
+            abr_config: QueueAwareAbrConfig::default(),
         }
     }
 
@@ -518,6 +634,12 @@ impl HermesPortConfig {
         self.key_rotation = policy;
         self
     }
+
+    /// Configures queue- and congestion-aware Semantic ABR thresholds.
+    pub fn with_abr_config(mut self, config: QueueAwareAbrConfig) -> Self {
+        self.abr_config = config;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -543,6 +665,7 @@ pub(super) struct HermesPortStats {
     pub(super) peers_evicted_timeout: AtomicU64,
     pub(super) packets_skipped_routing: AtomicU64,
     pub(super) key_rotations_completed: AtomicU64,
+    pub(super) peer_migrations: AtomicU64,
     pub(super) queue_backlog: AtomicUsize,
 }
 
@@ -590,6 +713,8 @@ pub struct HermesPortStatsSnapshot {
     pub packets_skipped_routing: u64,
     /// Total forward-secret hot re-handshakes / key rotations completed on existing peer sessions.
     pub key_rotations_completed: u64,
+    /// Total seamless authenticated peer address migrations (Wi-Fi/5G roaming or NAT rebinding).
+    pub peer_migrations: u64,
 }
 
 impl HermesPortStats {
@@ -615,6 +740,7 @@ impl HermesPortStats {
             peers_evicted_timeout: self.peers_evicted_timeout.load(Ordering::Relaxed),
             packets_skipped_routing: self.packets_skipped_routing.load(Ordering::Relaxed),
             key_rotations_completed: self.key_rotations_completed.load(Ordering::Relaxed),
+            peer_migrations: self.peer_migrations.load(Ordering::Relaxed),
         }
     }
 }
@@ -653,7 +779,7 @@ pub(super) enum RuntimeCommand {
 /// replay defense, compression, fragmentation, control-plane multiplexing, and transport I/O.
 pub struct HermesPort {
     sender: HermesSender,
-    inbound_rx: mpsc::Receiver<SemanticPacket>,
+    inbound_rx: mpsc::Receiver<ReceivedPacket>,
     control_rx: Option<mpsc::Receiver<ControlMessage>>,
     driver_handle: JoinHandle<()>,
 }
@@ -668,6 +794,7 @@ pub struct HermesSender {
     task_id: u32,
     local_addr: String,
     compress_by_default: bool,
+    abr_config: Arc<RwLock<QueueAwareAbrConfig>>,
     cmd_tx: mpsc::Sender<RuntimeCommand>,
     event_tx: broadcast::Sender<PeerEvent>,
     ready_count_rx: watch::Receiver<usize>,
@@ -864,12 +991,36 @@ impl HermesSender {
             .unwrap_or_default()
     }
 
-    /// Computes actionable Semantic Adaptive Bitrate (ABR) advice for each connected peer.
+    /// Returns the currently active [`QueueAwareAbrConfig`] thresholds and weights.
+    pub fn abr_config(&self) -> QueueAwareAbrConfig {
+        self.abr_config
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    /// Hot-updates the [`QueueAwareAbrConfig`] used by [`Self::link_advice`] and
+    /// [`Self::multicast_link_advice`] without restarting the port.
+    pub fn set_abr_config(&self, config: QueueAwareAbrConfig) {
+        if let Ok(mut g) = self.abr_config.write() {
+            *g = config;
+        }
+    }
+
+    /// Computes actionable queue- and congestion-aware Semantic ABR advice for each connected peer.
     pub fn link_advice(&self) -> Vec<LinkAdvice> {
+        let cfg = self.abr_config();
         self.link_metrics()
             .into_iter()
-            .map(compute_link_advice)
+            .map(|m| compute_link_advice_with_config(m, cfg))
             .collect()
+    }
+
+    /// Computes a single **RQ-NAC** coverage-quantile multicast [`LinkAdvice`] across all
+    /// connected peers (`coverage_quantile` in `(0.0, 1.0]`, e.g. `0.90`).
+    pub fn multicast_link_advice(&self, coverage_quantile: f32) -> Option<LinkAdvice> {
+        let metrics = self.link_metrics();
+        compute_multicast_link_advice(&metrics, coverage_quantile, self.abr_config())
     }
 
     /// Broadcasts a continuous latent tensor to all connected peers using default send options.
@@ -1091,12 +1242,77 @@ impl HermesPort {
         Self::spawn(transport, config)
     }
 
+    /// Convenience constructor binding a co-located multi-process Shared-Memory Lock-Free Ring
+    /// (`ShmTransport`, default `8 MiB` ring) configured for unthrottled single-frame delivery up
+    /// to `1 MiB` without UDP fragmentation.
+    #[cfg(unix)]
+    pub fn bind_shm(
+        listen_path: impl AsRef<std::path::Path>,
+        task_id: u32,
+        peer_path: Option<String>,
+    ) -> HermesResult<Self> {
+        let mut config = HermesPortConfig::new(task_id)
+            .with_fragment_pacing(None)
+            .with_max_fragment_payload(1024 * 1024);
+        if let Some(peer) = peer_path {
+            config = config.with_peer_addr(peer);
+        }
+        Self::bind_shm_with_config(
+            listen_path,
+            hermes_net_transport::DEFAULT_SHM_RING_CAPACITY,
+            config,
+        )
+    }
+
+    /// Full-control constructor binding a [`ShmTransport`] with explicit ring capacity and custom
+    /// [`HermesPortConfig`] (e.g., persistent identity, semantic profile, alignment policy, or ABR).
+    #[cfg(unix)]
+    pub fn bind_shm_with_config(
+        listen_path: impl AsRef<std::path::Path>,
+        ring_capacity_bytes: usize,
+        config: HermesPortConfig,
+    ) -> HermesResult<Self> {
+        let transport = ShmTransport::bind_with_capacity(listen_path, ring_capacity_bytes, true)?;
+        Self::spawn(transport, config)
+    }
+
+    /// Convenience constructor binding a zero-knowledge Ed25519-authenticated NAT-traversing
+    /// [`RelayTransport`] registered against `relay_addr` using `config.identity`.
+    pub async fn bind_relay(
+        local_udp_addr: &str,
+        relay_addr: impl Into<String>,
+        config: HermesPortConfig,
+    ) -> HermesResult<Self> {
+        Self::bind_relay_with_config(
+            local_udp_addr,
+            relay_addr,
+            RelayTransportConfig::default(),
+            config,
+        )
+        .await
+    }
+
+    /// Full-control constructor binding a [`RelayTransport`] with explicit [`RelayTransportConfig`]
+    /// and [`HermesPortConfig`].
+    pub async fn bind_relay_with_config(
+        local_udp_addr: &str,
+        relay_addr: impl Into<String>,
+        relay_config: RelayTransportConfig,
+        config: HermesPortConfig,
+    ) -> HermesResult<Self> {
+        let mut secret = config.identity.to_secret_bytes();
+        let transport = RelayTransport::bind(local_udp_addr, relay_addr, secret, relay_config).await;
+        secret.fill(0);
+        Self::spawn(transport?, config)
+    }
+
     /// Spawns a [`HermesPort`] over any hot-pluggable [`Transport`] driver.
     pub fn spawn<T: Transport>(transport: T, config: HermesPortConfig) -> HermesResult<Self> {
         let local_addr = transport.local_addr()?;
         let node_id = config.identity.node_id();
         let task_id = config.task_id;
         let compress_by_default = config.compress_by_default;
+        let abr_config = config.abr_config;
         let capacity = config.channel_capacity.max(16);
 
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
@@ -1128,6 +1344,7 @@ impl HermesPort {
             task_id,
             local_addr,
             compress_by_default,
+            abr_config: Arc::new(RwLock::new(abr_config)),
             cmd_tx,
             event_tx,
             ready_count_rx,
@@ -1267,9 +1484,26 @@ impl HermesPort {
         self.sender.link_metrics()
     }
 
-    /// Computes actionable Semantic Adaptive Bitrate (ABR) advice for each connected peer.
+    /// Returns the currently active [`QueueAwareAbrConfig`] thresholds and weights.
+    pub fn abr_config(&self) -> QueueAwareAbrConfig {
+        self.sender.abr_config()
+    }
+
+    /// Hot-updates the [`QueueAwareAbrConfig`] used by [`Self::link_advice`] and
+    /// [`Self::multicast_link_advice`] without restarting the port.
+    pub fn set_abr_config(&self, config: QueueAwareAbrConfig) {
+        self.sender.set_abr_config(config);
+    }
+
+    /// Computes actionable queue- and congestion-aware Semantic ABR advice for each connected peer.
     pub fn link_advice(&self) -> Vec<LinkAdvice> {
         self.sender.link_advice()
+    }
+
+    /// Computes a single **RQ-NAC** coverage-quantile multicast [`LinkAdvice`] across all
+    /// connected peers (`coverage_quantile` in `(0.0, 1.0]`, e.g. `0.90`).
+    pub fn multicast_link_advice(&self, coverage_quantile: f32) -> Option<LinkAdvice> {
+        self.sender.multicast_link_advice(coverage_quantile)
     }
 
     /// Enqueues a continuous latent tensor for AEAD-encrypted transmission to connected peers.
@@ -1357,13 +1591,28 @@ impl HermesPort {
 
     /// Receives the next authenticated and decrypted [`SemanticPacket`].
     pub async fn recv(&mut self) -> Option<SemanticPacket> {
-        self.inbound_rx.recv().await
+        self.inbound_rx.recv().await.map(|r| r.packet)
     }
 
     /// Receives the next authenticated and decrypted [`SemanticPacket`] within `timeout`.
     pub async fn recv_timeout(&mut self, timeout: Duration) -> HermesResult<SemanticPacket> {
+        self.recv_with_meta_timeout(timeout).await.map(|r| r.packet)
+    }
+
+    /// Receives the next authenticated [`SemanticPacket`] together with receiver-side erasure,
+    /// prefix-boundary, and FEC recovery [`DeliveryMeta`].
+    pub async fn recv_with_meta(&mut self) -> Option<ReceivedPacket> {
+        self.inbound_rx.recv().await
+    }
+
+    /// Receives the next authenticated [`ReceivedPacket`] (packet + [`DeliveryMeta`]) within
+    /// `timeout`.
+    pub async fn recv_with_meta_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> HermesResult<ReceivedPacket> {
         match tokio::time::timeout(timeout, self.inbound_rx.recv()).await {
-            Ok(Some(pkt)) => Ok(pkt),
+            Ok(Some(received)) => Ok(received),
             Ok(None) => Err(HermesError::ChannelClosed),
             Err(_) => Err(HermesError::Timeout),
         }

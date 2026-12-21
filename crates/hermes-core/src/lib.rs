@@ -104,8 +104,9 @@ pub use packet::{
     FLAG_TELEMETRY, HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
 };
 pub use port::{
-    FragmentPacingConfig, HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender,
-    KeyRotationPolicy, PeerEvent, PeerInfo, RoutingPolicy, SendOptions, DEFAULT_SEND_PRIORITY,
+    DeliveryMeta, FragmentPacingConfig, HermesPort, HermesPortConfig, HermesPortStatsSnapshot,
+    HermesSender, KeyRotationPolicy, PeerEvent, PeerInfo, ReceivedPacket, RoutingPolicy,
+    SendOptions, DEFAULT_SEND_PRIORITY,
 };
 pub use quantize::{
     dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,
@@ -113,6 +114,7 @@ pub use quantize::{
     truncate_prefix_fp32, QINT8_SCALE_HEADER_LEN,
 };
 pub use telemetry::{
-    compute_link_advice, LinkAdvice, LinkMetrics, RecommendedQuantize, TelemetryFrame,
+    compute_link_advice, compute_link_advice_with_config, compute_multicast_link_advice,
+    LinkAdvice, LinkMetrics, QueueAwareAbrConfig, RecommendedQuantize, TelemetryFrame,
     TELEMETRY_FRAME_LEN,
 };

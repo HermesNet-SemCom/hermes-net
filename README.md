@@ -1,4 +1,4 @@
-# Hermes-Net (`v0.6.0`)
+# Hermes-Net (`v0.7.0`)
 
 [![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
 [![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)
@@ -15,7 +15,7 @@ Hermes-Net provides a high-performance, cryptographically authenticated, replay-
 ## Core Design Principles
 
 1. **Dynamic Envelope over Deep Generics** — All payloads travel inside a uniform binary `SemanticPacket` (`LatentTensor`, `DiscreteTokens`, `RawBytes`) with compact big-endian headers, optional LZ4 compression, online `FP16`/`INT8` quantization, model-agnostic ISFR prefix truncation, and zero-copy `Bytes::slice` decoding—keeping neural encoders cleanly decoupled in user space.
-2. **High-Cohesion Black-Box Encapsulation & Mechanism/Policy Separation** — Multi-peer session handshakes, authenticated KB/codebook alignment & hot re-handshake, optional automatic PFS key rotation, event-driven `PeerEvent` lifecycle streams, encrypted control-plane multiplexing (`FLAG_CONTROL_PLANE`), peer liveness/eviction, subscription- & alignment-aware routing, multi-level priority scheduling, configurable large-tensor fragment pacing, runtime policy hooks, split data/control byte observability, AEAD encryption, replay defense, MTU fragmentation, GF(2⁸) Prefix UEP-FEC, AoIS scheduling, encrypted link telemetry, signed LAN peer discovery, and local low-latency IPC (`UnixDatagramTransport` / `LocalBus`) are encapsulated cleanly around `HermesPort`—without embedding scenario-specific optimization heuristics in core crates.
+2. **High-Cohesion Black-Box Encapsulation & Mechanism/Policy Separation** — Multi-peer session handshakes, authenticated KB/codebook alignment & hot re-handshake, optional automatic PFS key rotation, authenticated peer address roaming (`PeerEvent::AddressMigrated`), event-driven `PeerEvent` lifecycle streams, encrypted control-plane multiplexing (`FLAG_CONTROL_PLANE`), peer liveness/eviction, subscription- & alignment-aware routing, multi-level priority scheduling, configurable large-tensor fragment pacing, runtime policy hooks, split data/control byte observability, AEAD encryption, replay defense, MTU fragmentation, GF(2⁸) Prefix UEP-FEC, erasure-aware `DeliveryMeta`, AoIS scheduling, queue-aware & multicast coverage-quantile Semantic ABR, signed LAN peer discovery, and a 5-tier transport matrix (`LocalBus` / `ShmTransport` / `UnixDatagramTransport` / `UdpTransport` / zero-knowledge `RelayTransport`) are encapsulated cleanly around `HermesPort`—without embedding scenario-specific optimization heuristics in core crates.
 3. **Serious Cryptography + Typestate Enforcement** — Zero plaintext data or control bypasses:
    - **Ed25519** mutual node identity authentication (`NodeIdentity`) covering handshakes, `SemanticProfile` alignment metadata, and LAN discovery beacons
    - **X25519 ECDH + HKDF-SHA256** ephemeral key exchange for Perfect Forward Secrecy (`HandshakeSession`) with backward-compatible v1 (`105 B`) / v2 (`147 B`) domain separation
@@ -31,6 +31,9 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 | Research Paper | Adopted Idea | Hermes-Net Implementation |
 | :--- | :--- | :--- |
+| **Relay SemCom Security** — Sagduyu, Erpek & Yener, *AI-Native Task-Oriented Semantic Communications over a Relay: Benefits and Vulnerabilities* ([arXiv:2611.08155](https://arxiv.org/abs/2611.08155), [note](docs/papers/15-relay-semcom-2611.08155.md); companion [arXiv:2606.31973](https://arxiv.org/abs/2606.31973)) | Untrusted semantic relays operating on plaintext latents expose semantic privacy leakage and `-89.4%` Byzantine accuracy collapse, motivating zero-knowledge ciphertext-only relaying. | Zero-knowledge Ed25519-registered `RelayServer` & `RelayTransport` in [relay.rs](crates/hermes-transport/src/relay.rs) (forwarding opaque ChaCha20-Poly1305 frames strictly by `NodeId` with direct P2P bypass) + post-AEAD authenticated peer address roaming in [port/driver.rs](crates/hermes-core/src/port/driver.rs). |
+| **Queue-Aware SemCom** — Sagduyu & Erpek, *When Semantic Communication Meets Queueing: Cross-Layer Latency and Task Fidelity Optimization* ([arXiv:2605.05514](https://arxiv.org/abs/2605.05514), [note](docs/papers/16-queue-semcom-2605.05514.md)) | Latent size linearly inflates service time and queueing delay while task accuracy saturates; Lyapunov drift-plus-penalty queue-aware rate control expands the stable load region. | `QueueAwareAbrConfig`, continuous `congestion_score`, `compute_link_advice_with_config`, and kernel-level `compute_multicast_link_advice` in [telemetry.rs](crates/hermes-core/src/telemetry.rs) & `HermesPort::multicast_link_advice()`. |
+| **LGSemCom** — Bo, Tao et al., *Lightweight Generative Image Semantic Communication over Packet Erasure Channels* ([arXiv:2609.06989](https://arxiv.org/abs/2609.06989), [note](docs/papers/17-lgsemcom-2609.06989.md)) | Erasure-Aware Weighting ($M = 1 + \omega E$) outperforms FEC baselines under 32.3% burst loss when the transport exposes exact receiver-detected missing-packet masks. | Zero-wire-cost `DeliveryMeta` & `ReceivedPacket` (`recv_with_meta()`, Python `recv_packet()["delivery_meta"]`) in [fragment.rs](crates/hermes-core/src/fragment.rs) & [port/mod.rs](crates/hermes-core/src/port/mod.rs) exposing exact prefix byte boundaries, FEC recoveries, and `missing_fragment_indices`. |
 | **SPAT** — *A Semantic Port-Aware Adaptive-Rate Transmission Protocol for Semantic Communication* ([arXiv:2605.00897](https://arxiv.org/abs/2605.00897), [note](docs/papers/09-spat-2605.00897.md)) | Transport-level benchmark methodology comparing SemCom against HOL-blocking reliable ARQ/TCP and unprotected UDP on end-to-end `p50`/`p95`/`p99` tail latency and semantic reconstruction fidelity. | Reproducible `Hermes-Bench` evaluation suite in [examples/hermes_bench.rs](examples/hermes_bench.rs) comparing Hermes-Net vs. TCP-ARQ (HOL) vs. Raw UDP across ResiGLC wireless burst presets with Markdown & JSON reporting. |
 | **ComVLA** — *Communication-Aware Split Inference for VLA Models in 6G-Connected Robotics* (*IEEE GLOBECOM*, 2026; [arXiv:2609.07838](https://arxiv.org/abs/2609.07838), [note](docs/papers/10-comvla-2609.07838.md)) | Embodied robotics split inference (`68–272 KB/step` at 20 Hz, INT8/FP16 quantization halving/quartering payload with minimal task loss) demands zero-copy tensor handoff and unthrottled large-tensor bursts. | Pure-Rust DLPack zero-copy bridge (`DlpackTensor`) in [dlpack.rs](crates/hermes-py/src/dlpack.rs), configurable `FragmentPacingConfig` in [port/mod.rs](crates/hermes-core/src/port/mod.rs), `UdpTransport::bind_with_buffers` in [udp.rs](crates/hermes-transport/src/udp.rs), and channel-budget ABR in [bus.py](crates/hermes-py/python/hermes_net/bus.py). |
 | **ISC3** — Li, Chang et al., *Integrated Sensing, Computing, Communication, and Control for Time-Sequence-Based Semantic Communications* ([arXiv:2505.03127](https://arxiv.org/abs/2505.03127), [note](docs/papers/11-isc3-2505.03127.md)) | Time-sequence semantic gating (up to `-85%` duty cycle) paired with receiver-side state continuity / prediction during silence over standard IP/WLAN stacks without custom PHY radios. | Python `SemanticAgentBus` adapter in [bus.py](crates/hermes-py/python/hermes_net/bus.py) combining `PySemanticGate` duty-cycle telemetry with per-peer non-blocking state cache and optional user `predictor(prev_state, silence_ms)` hooks. |
@@ -51,31 +54,33 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.6.0)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v0.7.0)
 ├── crates/
 │   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, SemanticProfile alignment, AEAD, ReplayFilter
-│   ├── hermes-transport/       # `Transport` trait, `UdpTransport`, `UnixDatagramTransport`, `LocalBus`/`InProcessTransport`, `LossyTransport`, `ChannelSimTransport`
-│   ├── hermes-core/            # `packet`, `control`, `quantize`, `fec`, `fragment`, `aois`, `telemetry`, `discovery`, `port` (with `PeerEvent`, pacing & PFS key rotation)
-│   └── hermes-py/              # PyO3 + pure-Rust DLPack C ABI (`DlpackTensor`, `PyHermesPort`, `PyPeerEventStream`) + Python `SemanticAgentBus`
+│   ├── hermes-transport/       # `Transport`, `UdpTransport`, `RelayServer`/`RelayTransport`, `ShmTransport`, `UnixDatagramTransport`, `LocalBus`, `LossyTransport`, `ChannelSimTransport`
+│   ├── hermes-core/            # `packet`, `control`, `quantize`, `fec`, `fragment`, `aois`, `telemetry` (Queue-Aware & Multicast ABR), `discovery`, `port` (`PeerEvent`, roaming, `DeliveryMeta`, pacing, PFS rotation)
+│   └── hermes-py/              # PyO3 + pure-Rust DLPack C ABI (`DlpackTensor`, `PyHermesPort`, `PyRelayServer`, `PyPeerEventStream`) + Python `SemanticAgentBus`
 ├── examples/
-│   ├── hermes_bench.rs                  # v0.6.0 Hermes-Bench: Hermes-Net vs. TCP-ARQ (HOL) vs. Raw UDP across EP1/EP2/EP3
-│   ├── rust_p2p.rs                      # Pure-Rust two-node encrypted P2P tensor echo
-│   ├── v030_semantic_control_bench.rs   # 15% loss ablation: Baseline FIFO vs. Hermes v0.3.0
-│   ├── v040_burst_channel_ablation.rs   # ResiGLC 3-state Markov (EP1/EP2/EP3) burst-loss ablation
-│   ├── python_marl_demo.py              # Two-process Python MARL latent tensor exchange & latency check
-│   ├── python_mesh_v020_demo.py         # 3-agent mesh, 128KB fragmentation, LZ4 & FP16/INT8 Python demo
-│   ├── python_semantic_abr_demo.py      # v0.3.0 AoIS SemanticGate, prefix truncation & Semantic ABR Python demo
-│   ├── python_v040_kb_alignment_demo.py # v0.4.0 KB alignment, hot codebook evolution & signed LAN discovery demo
-│   ├── python_v050_control_plane_demo.py # v0.5.0 control plane, subscription/alignment routing & runtime hooks demo
-│   └── python_v060_dlpack_bus_demo.py   # v0.6.0 DLPack zero-copy, SemanticAgentBus, PeerEvent stream & Unix IPC demo
+│   ├── hermes_bench.rs                     # v0.6.0 Hermes-Bench: Hermes-Net vs. TCP-ARQ (HOL) vs. Raw UDP across EP1/EP2/EP3
+│   ├── rust_p2p.rs                         # Pure-Rust two-node encrypted P2P tensor echo
+│   ├── v030_semantic_control_bench.rs      # 15% loss ablation: Baseline FIFO vs. Hermes v0.3.0
+│   ├── v040_burst_channel_ablation.rs      # ResiGLC 3-state Markov (EP1/EP2/EP3) burst-loss ablation
+│   ├── python_marl_demo.py                 # Two-process Python MARL latent tensor exchange & latency check
+│   ├── python_mesh_v020_demo.py            # 3-agent mesh, 128KB fragmentation, LZ4 & FP16/INT8 Python demo
+│   ├── python_semantic_abr_demo.py         # v0.3.0 AoIS SemanticGate, prefix truncation & Semantic ABR Python demo
+│   ├── python_v040_kb_alignment_demo.py    # v0.4.0 KB alignment, hot codebook evolution & signed LAN discovery demo
+│   ├── python_v050_control_plane_demo.py   # v0.5.0 control plane, subscription/alignment routing & runtime hooks demo
+│   ├── python_v060_dlpack_bus_demo.py      # v0.6.0 DLPack zero-copy, SemanticAgentBus, PeerEvent stream & Unix IPC demo
+│   └── python_v070_relay_shm_erasure_demo.py # v0.7.0 Zero-Knowledge Relay, 1 MiB SHM ring IPC, Multicast ABR & DeliveryMeta demo
 ├── tests/
-│   ├── crypto_pipeline_test.rs                  # End-to-end AEAD, tamper, and 1,000-packet replay stress tests
-│   ├── integration_loopback_test.rs             # Live UDP loopback, MITM injection, hot-reconnect & lossy WAN tests
-│   ├── v020_mesh_and_semantic_test.rs           # Multi-peer mesh, task Pub/Sub, 128KB frag, concurrency & ISFR partial delivery
-│   ├── v030_semantic_control_test.rs            # Prefix UEP-FEC recovery, AoIS freshness queue, encrypted telemetry & forgery tests
-│   ├── v040_alignment_channel_discovery_test.rs # KB alignment gates, hot re-handshake, ResiGLC bursts & signed LAN discovery
-│   ├── v050_control_plane_routing_test.rs       # Control-plane multiplexing, liveness eviction, subscription/alignment routing & priority
-│   └── v060_ecosystem_events_ipc_test.rs        # PeerEvent lifecycle stream, PFS key rotation, 256KB pacing, Unix IPC & LocalBus
+│   ├── crypto_pipeline_test.rs                      # End-to-end AEAD, tamper, and 1,000-packet replay stress tests
+│   ├── integration_loopback_test.rs                 # Live UDP loopback, MITM injection, hot-reconnect & lossy WAN tests
+│   ├── v020_mesh_and_semantic_test.rs               # Multi-peer mesh, task Pub/Sub, 128KB frag, concurrency & ISFR partial delivery
+│   ├── v030_semantic_control_test.rs                # Prefix UEP-FEC recovery, AoIS freshness queue, encrypted telemetry & forgery tests
+│   ├── v040_alignment_channel_discovery_test.rs     # KB alignment gates, hot re-handshake, ResiGLC bursts & signed LAN discovery
+│   ├── v050_control_plane_routing_test.rs           # Control-plane multiplexing, liveness eviction, subscription/alignment routing & priority
+│   ├── v060_ecosystem_events_ipc_test.rs            # PeerEvent lifecycle stream, PFS key rotation, 256KB pacing, Unix IPC & LocalBus
+│   └── v070_relay_roaming_abr_erasure_shm_test.rs   # Zero-knowledge relay, roaming + spoof defense, queue/multicast ABR, erasure meta & 1.5 MiB SHM
 ├── benches/
 │   └── latency_throughput.rs   # Criterion benchmarks for 1x128 FP32 crypto & UDP loopback RTT
 ├── docs/
@@ -85,7 +90,8 @@ hermes-net/
 │   ├── v0.4.0-plan.md          # `v0.4.0` KB alignment, ChannelSimTransport & signed LAN discovery baseline
 │   ├── v0.5.0-plan.md          # `v0.5.0` encrypted control plane, routing, liveness & runtime hooks spec
 │   ├── v0.6.0-plan.md          # `v0.6.0` DLPack zero-copy, Hermes-Bench, lifecycle events & local IPC spec
-│   └── papers/                 # Frontier semantic communication paper reading notes (01–14)
+│   ├── v0.7.0-plan.md          # `v0.7.0` zero-knowledge relay, roaming, queue ABR, erasure metadata & ShmTransport spec
+│   └── papers/                 # Frontier semantic communication paper reading notes (01–17)
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -131,7 +137,7 @@ Or add directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hermes-net = "0.6.0"
+hermes-net = "0.7.0"
 ```
 
 ### 1. Rust Core: Build, Test & Run Examples
@@ -143,7 +149,7 @@ Requirements: Rust 2021 Edition toolchain (`rustc` / `cargo`).
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 101 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, events, IPC & doctest suites
+# Run all 111 unit, integration, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, events, IPC, relay, roaming, erasure & SHM suites
 cargo test --workspace
 
 # Run the pure-Rust two-node encrypted UDP echo example
@@ -233,6 +239,9 @@ python examples/python_v050_control_plane_demo.py
 
 # Run v0.6.0 DLPack Zero-Copy + SemanticAgentBus + PeerEvent Stream + Unix IPC demo
 python examples/python_v060_dlpack_bus_demo.py
+
+# Run v0.7.0 Zero-Knowledge Relay + 1 MiB SHM Ring IPC + Multicast ABR + Erasure Metadata demo
+python examples/python_v070_relay_shm_erasure_demo.py
 ```
 
 #### Python API Example (`v0.4.0`)
@@ -308,15 +317,15 @@ cargo bench --bench latency_throughput
 - **Compile-time Typestate**: Verified via `compile_fail` doctest in `hermes-guard` that `GuardedPacket<Plain>` cannot be passed to encrypted transmit boundaries—enforced uniformly across data, fragments, FEC parity shards, and telemetry probes.
 - **Full-Duplex Concurrency**: `PortDriver` decouples inbound UDP polling from outbound transmission via a dedicated writer task with a high-priority control lane (handshakes + telemetry) and a bounded `WireBatch` data lane, while `hermes-py` shares a single process-wide Tokio runtime (`OnceLock`).
 - **Key Hygiene & Nonce Safety**: Raw 256-bit `SessionKeys` are wiped via `zeroize` on `Drop`; per-peer `send_seq` enforces checked monotonic increment (never wrapping nonces), and AoIS staleness overwriting executes *prior* to sequence allocation.
-- **Tamper, Replay, Forgery & Misalignment Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` / `FLAG_CONTROL_PLANE` / `DiscoveryBeacon` injections are silently dropped without poisoning `ReplayFilter`, `LinkMetrics`, peer subscriptions, or discovery tables; `AlignmentPolicy` blocks KB/ontology mismatches at handshake time; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD.
-- **Test, Doc & Packaging Coverage**: **101 / 101** Rust workspace tests & doctests passing (plus end-to-end Python DLPack / `SemanticAgentBus` / Unix IPC verification), zero Clippy warnings, zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` across all 4 publishable crates.
+- **Tamper, Replay, Forgery, Relay & Misalignment Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` / `FLAG_CONTROL_PLANE` / `DiscoveryBeacon` / relay `Register` / spoofed address-roaming injections are silently dropped without poisoning `ReplayFilter`, `LinkMetrics`, peer addresses, peer subscriptions, or discovery tables; `AlignmentPolicy` blocks KB/ontology mismatches at handshake time; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD.
+- **Test, Doc & Packaging Coverage**: **111 / 111** Rust workspace tests & doctests passing (plus end-to-end Python DLPack / `SemanticAgentBus` / Unix IPC / Zero-Knowledge Relay / 1 MiB SHM Ring / Multicast ABR / Erasure Metadata verification), zero Clippy warnings, zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` across all 4 publishable crates.
 
 ---
 
 ## Documentation & Research Notes
 
-- **Current Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md) | [docs/v0.4.0-plan.md](docs/v0.4.0-plan.md) | [docs/v0.5.0-plan.md](docs/v0.5.0-plan.md) | [docs/v0.6.0-plan.md](docs/v0.6.0-plan.md)
-- **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes (01–14) covering *GoAgentNet*, *DeKAP*, *ISFR*, *AoIS*, *JNCA 2025 Security Survey*, *MetaCom*, *ResiGLC*, *Semantic Channel Theory*, *SPAT*, *ComVLA*, *ISC3*, *RQ-NAC*, *DA-AoM*, and *ESC*.
+- **Current Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md) | [docs/v0.4.0-plan.md](docs/v0.4.0-plan.md) | [docs/v0.5.0-plan.md](docs/v0.5.0-plan.md) | [docs/v0.6.0-plan.md](docs/v0.6.0-plan.md) | [docs/v0.7.0-plan.md](docs/v0.7.0-plan.md)
+- **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes (01–17) covering *GoAgentNet*, *DeKAP*, *ISFR*, *AoIS*, *JNCA 2025 Security Survey*, *MetaCom*, *ResiGLC*, *Semantic Channel Theory*, *SPAT*, *ComVLA*, *ISC3*, *RQ-NAC*, *DA-AoM*, *ESC*, *Relay SemCom Security*, *Queue-Aware SemCom*, and *LGSemCom*.
 
 ---
 

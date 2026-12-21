@@ -40,8 +40,8 @@ use crate::packet::{
 };
 use crate::port::scheduler::OutboundScheduler;
 use crate::port::{
-    FragmentPacingConfig, HermesPortConfig, HermesPortStats, OutboundRequest, PeerEvent,
-    PeerViewSlot, RoutingPolicy, RuntimeCommand, SendTarget,
+    DeliveryMeta, FragmentPacingConfig, HermesPortConfig, HermesPortStats, OutboundRequest,
+    PeerEvent, PeerViewSlot, ReceivedPacket, RoutingPolicy, RuntimeCommand, SendTarget,
 };
 use crate::telemetry::{LinkMetrics, PeerTelemetryTracker, TelemetryFrame};
 use crate::HermesError;
@@ -397,7 +397,7 @@ pub(super) struct PortDriver<T: Transport> {
     peers: HashMap<[u8; 32], PeerSession>,
     scheduler: OutboundScheduler,
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    inbound_tx: mpsc::Sender<SemanticPacket>,
+    inbound_tx: mpsc::Sender<ReceivedPacket>,
     control_tx: mpsc::Sender<ControlMessage>,
     event_tx: broadcast::Sender<PeerEvent>,
     ready_count_tx: watch::Sender<usize>,
@@ -413,7 +413,7 @@ impl<T: Transport> PortDriver<T> {
         local_addr: String,
         config: HermesPortConfig,
         cmd_rx: mpsc::Receiver<RuntimeCommand>,
-        inbound_tx: mpsc::Sender<SemanticPacket>,
+        inbound_tx: mpsc::Sender<ReceivedPacket>,
         control_tx: mpsc::Sender<ControlMessage>,
         event_tx: broadcast::Sender<PeerEvent>,
         ready_count_tx: watch::Sender<usize>,
@@ -632,6 +632,26 @@ impl<T: Transport> PortDriver<T> {
     }
 
     #[inline]
+    fn record_address_migration(
+        &mut self,
+        node_id: [u8; 32],
+        old_addr: String,
+        new_addr: &str,
+    ) {
+        self.pending_dials.remove(&old_addr);
+        self.stats.peer_migrations.fetch_add(1, Ordering::Relaxed);
+        debug!(
+            old = %old_addr,
+            new = %new_addr,
+            "authenticated peer migrated to new transport address"
+        );
+        self.emit_event(PeerEvent::AddressMigrated {
+            node_id,
+            old_addr,
+            new_addr: new_addr.to_string(),
+        });
+    }
+
     fn emit_event(&self, event: PeerEvent) {
         if self.event_tx.receiver_count() > 0 {
             let _ = self.event_tx.send(event);
@@ -963,9 +983,14 @@ impl<T: Transport> PortDriver<T> {
                 active.last_seen_ms.store(now, Ordering::Relaxed);
                 let profile_changed = active.semantic_profile != signed_msg.semantic_profile
                     || active.alignment != alignment;
-                let changed = active.peer_addr != src_addr || profile_changed;
+                let addr_migrated = if !src_addr.is_empty() && active.peer_addr != src_addr {
+                    let old_addr = std::mem::replace(&mut active.peer_addr, src_addr.to_string());
+                    Some(old_addr)
+                } else {
+                    None
+                };
+                let changed = addr_migrated.is_some() || profile_changed;
                 if changed {
-                    active.peer_addr = src_addr.to_string();
                     active.semantic_profile = signed_msg.semantic_profile;
                     active.alignment = alignment;
                 }
@@ -989,6 +1014,9 @@ impl<T: Transport> PortDriver<T> {
                 }
                 if changed {
                     self.sync_peer_view();
+                }
+                if let Some(old_addr) = addr_migrated {
+                    self.record_address_migration(header.source_node, old_addr, src_addr);
                 }
                 if profile_changed {
                     self.emit_event(PeerEvent::ProfileUpdated {
@@ -1052,6 +1080,7 @@ impl<T: Transport> PortDriver<T> {
 
         let prev_state = self.peers.get(&header.source_node).map(|p| {
             (
+                p.peer_addr.clone(),
                 p.subscribed_tasks.clone(),
                 p.handshake_task_id,
                 p.semantic_profile,
@@ -1059,14 +1088,16 @@ impl<T: Transport> PortDriver<T> {
             )
         });
         let was_rehandshake = prev_state.is_some();
-        let (prev_subscribed, prev_handshake_task_id, prev_profile_changed) = match prev_state {
-            Some((subs, htid, prev_prof, prev_align)) => (
-                subs,
-                Some(htid),
-                prev_prof != signed_msg.semantic_profile || prev_align != alignment,
-            ),
-            None => (None, None, false),
-        };
+        let (prev_addr_migrated, prev_subscribed, prev_handshake_task_id, prev_profile_changed) =
+            match prev_state {
+                Some((prev_addr, subs, htid, prev_prof, prev_align)) => (
+                    (!src_addr.is_empty() && prev_addr != src_addr).then_some(prev_addr),
+                    subs,
+                    Some(htid),
+                    prev_prof != signed_msg.semantic_profile || prev_align != alignment,
+                ),
+                None => (None, None, None, false),
+            };
         let handshake_task_id = if self.subscribed_tasks.contains(&header.task_id) {
             header.task_id
         } else {
@@ -1116,6 +1147,9 @@ impl<T: Transport> PortDriver<T> {
                 semantic_profile: signed_msg.semantic_profile,
                 alignment,
             });
+            if let Some(old_addr) = prev_addr_migrated {
+                self.record_address_migration(header.source_node, old_addr, src_addr);
+            }
             if prev_profile_changed {
                 self.emit_event(PeerEvent::ProfileUpdated {
                     node_id: header.source_node,
@@ -1183,10 +1217,21 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
-        // Refresh peer liveness atomically and observe authenticated sequence across all frames.
+        // Refresh peer liveness atomically, observe authenticated sequence, and seamlessly
+        // migrate `peer_addr` if the authenticated peer roamed to a new IP:port / direct path.
         peer.last_seen_ms.store(now, Ordering::Relaxed);
         peer.telemetry
             .record_inbound_seq(verified_header.sequence_id);
+        let migrated_from = if !src_addr.is_empty() && peer.peer_addr != src_addr {
+            Some(std::mem::replace(&mut peer.peer_addr, src_addr.to_string()))
+        } else {
+            None
+        };
+
+        if let Some(old_addr) = migrated_from {
+            self.sync_peer_view();
+            self.record_address_migration(header.source_node, old_addr, src_addr);
+        }
 
         if verified_header.is_control_plane() {
             self.stats
@@ -1364,14 +1409,18 @@ impl<T: Transport> PortDriver<T> {
         verified_header: PacketHeader,
         body: Bytes,
     ) {
+        let body_len = body.len();
         match SemanticPayload::decode(body) {
             Ok(payload) => {
                 self.stats.packets_received.fetch_add(1, Ordering::Relaxed);
-                let pkt = SemanticPacket {
-                    header: verified_header,
-                    payload,
+                let received = ReceivedPacket {
+                    packet: SemanticPacket {
+                        header: verified_header,
+                        payload,
+                    },
+                    meta: DeliveryMeta::complete_single(body_len),
                 };
-                if self.inbound_tx.try_send(pkt).is_err() {
+                if self.inbound_tx.try_send(received).is_err() {
                     warn!("HermesPort inbound channel full; dropping decrypted packet");
                 }
             }
@@ -1396,7 +1445,8 @@ impl<T: Transport> PortDriver<T> {
                 .fec_fragments_recovered
                 .fetch_add(reassembled.fec_recovered_fragments as u64, Ordering::Relaxed);
         }
-        if self.inbound_tx.try_send(reassembled.packet).is_err() {
+        let received = ReceivedPacket::from_reassembled(reassembled);
+        if self.inbound_tx.try_send(received).is_err() {
             warn!("HermesPort inbound channel full; dropping reassembled packet");
         }
     }

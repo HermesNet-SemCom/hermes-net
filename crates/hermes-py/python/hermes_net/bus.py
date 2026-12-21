@@ -24,7 +24,7 @@ StatePredictor = Callable[[Any, float], Any]
 
 @dataclass
 class PeerStateEntry:
-    """Latest semantic state cached for a remote peer."""
+    """Latest semantic state cached for a remote peer, including erasure-aware delivery metadata."""
 
     source_node: bytes
     payload: Any
@@ -32,6 +32,7 @@ class PeerStateEntry:
     sequence_id: int
     received_at_monotonic: float
     packet_timestamp_ms: int
+    delivery_meta: Optional[Dict[str, Any]] = None
 
 
 class SemanticAgentBus:
@@ -88,28 +89,17 @@ class SemanticAgentBus:
     def _select_abr_tier(
         self, peer_node_id: Optional[bytes]
     ) -> Tuple[Optional[str], Optional[float]]:
-        """Selects (quantize, prefix_ratio) via peer-specific or RQ-NAC coverage-quantile ABR."""
-        advices = self.port.link_advice()
-        if not advices:
-            return None, None
-
+        """Selects (quantize, prefix_ratio) via peer-specific or Rust kernel multicast quantile ABR."""
         if peer_node_id is not None:
-            for item in advices:
+            for item in self.port.link_advice():
                 if bytes(item["peer_node_id"]) == peer_node_id:
                     prefix = float(item["prefix_ratio"])
                     return str(item["quantize"]), (prefix if prefix < 1.0 else None)
             return None, None
 
-        # Rank peers from best to worst (loss_rate, srtt_ms); pick coverage_quantile rank.
-        ranked = sorted(
-            advices,
-            key=lambda a: (float(a["loss_rate"]), float(a["srtt_ms"])),
-        )
-        idx = min(
-            len(ranked) - 1,
-            max(0, math.ceil(self.coverage_quantile * len(ranked)) - 1),
-        )
-        chosen = ranked[idx]
+        chosen = self.port.multicast_link_advice(self.coverage_quantile)
+        if chosen is None:
+            return None, None
         prefix = float(chosen["prefix_ratio"])
         return str(chosen["quantize"]), (prefix if prefix < 1.0 else None)
 
@@ -228,6 +218,7 @@ class SemanticAgentBus:
                 sequence_id=int(pkt["sequence_id"]),
                 received_at_monotonic=time.monotonic(),
                 packet_timestamp_ms=int(pkt["timestamp_ms"]),
+                delivery_meta=pkt.get("delivery_meta"),
             )
             ingested += 1
         return ingested

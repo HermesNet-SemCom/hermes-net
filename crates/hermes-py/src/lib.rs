@@ -12,16 +12,21 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermes_net_core::{
-    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryPolicy, FecConfig,
+    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryMeta, DeliveryPolicy, FecConfig,
     FragmentPacingConfig, HermesError, HermesPort, HermesPortConfig, HermesSender,
-    KeyRotationPolicy, LanDiscovery, LanDiscoveryConfig, OutboundQueuePolicy, PeerEvent,
-    RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions,
+    KeyRotationPolicy, LanDiscovery, LanDiscoveryConfig, LinkAdvice, OutboundQueuePolicy,
+    PeerEvent, RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions,
     DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
 };
 use hermes_net_guard::NodeIdentity;
 #[cfg(unix)]
-use hermes_net_transport::{strip_unix_prefix, UnixDatagramTransport};
-use hermes_net_transport::UdpTransport;
+use hermes_net_transport::{
+    strip_shm_prefix, strip_unix_prefix, ShmTransport, UnixDatagramTransport,
+    DEFAULT_SHM_RING_CAPACITY,
+};
+use hermes_net_transport::{
+    RelayServer, RelayServerConfig, RelayTransport, RelayTransportConfig, UdpTransport,
+};
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -203,7 +208,9 @@ impl PyHermesPort {
         key_rotation_max_age_ms=None,
         key_rotation_max_packets=None,
         recv_buf_bytes=None,
-        send_buf_bytes=None
+        send_buf_bytes=None,
+        relay_addr=None,
+        shm_ring_capacity=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -235,6 +242,8 @@ impl PyHermesPort {
         key_rotation_max_packets: Option<u64>,
         recv_buf_bytes: Option<usize>,
         send_buf_bytes: Option<usize>,
+        relay_addr: Option<String>,
+        shm_ring_capacity: Option<usize>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
@@ -243,14 +252,20 @@ impl PyHermesPort {
         let profile = build_optional_profile(kb_hash, codebook_version, ontology_id, feature_dim)?;
 
         let is_unix = listen_addr.starts_with("unix://");
+        let is_shm = listen_addr.starts_with("shm://");
         let pacing = match fragment_pacing_burst {
-            Some(burst) if burst > 0 && fragment_pacing_delay_ms > 0 && !is_unix => {
+            Some(burst) if burst > 0 && fragment_pacing_delay_ms > 0 && !is_unix && !is_shm => {
                 Some(FragmentPacingConfig::new(
                     burst,
                     Duration::from_millis(fragment_pacing_delay_ms),
                 ))
             }
             _ => None,
+        };
+        let eff_max_frag = if is_shm && max_fragment_payload == DEFAULT_MAX_FRAGMENT_PAYLOAD {
+            1024 * 1024
+        } else {
+            max_fragment_payload
         };
 
         let key_rotation = if key_rotation_max_age_ms.is_some()
@@ -267,7 +282,7 @@ impl PyHermesPort {
         let mut config = HermesPortConfig::new(task_id)
             .with_identity(identity.clone())
             .with_compression(compress)
-            .with_max_fragment_payload(max_fragment_payload)
+            .with_max_fragment_payload(eff_max_frag)
             .with_queue_policy(if freshness_queue {
                 OutboundQueuePolicy::FreshnessLatestPerTask
             } else {
@@ -294,6 +309,10 @@ impl PyHermesPort {
             if is_unix {
                 return strip_unix_prefix(&addr).to_string();
             }
+            #[cfg(unix)]
+            if is_shm {
+                return strip_shm_prefix(&addr).to_string();
+            }
             addr
         };
         if let Some(peer) = peer_addr {
@@ -313,8 +332,25 @@ impl PyHermesPort {
         };
         config = config.with_delivery_policy(policy);
 
+        let mut secret = identity.to_secret_bytes();
         let mut port = rt
             .block_on(async {
+                if is_shm {
+                    #[cfg(unix)]
+                    {
+                        let cap = shm_ring_capacity.unwrap_or(DEFAULT_SHM_RING_CAPACITY);
+                        let transport = ShmTransport::bind_with_capacity(listen_addr, cap, true)
+                            .map_err(HermesError::from)?;
+                        return HermesPort::spawn(transport, config);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = shm_ring_capacity;
+                        return Err(HermesError::MalformedPacket(
+                            "shm:// transport is only supported on Unix platforms".to_string(),
+                        ));
+                    }
+                }
                 if is_unix {
                     #[cfg(unix)]
                     {
@@ -329,6 +365,19 @@ impl PyHermesPort {
                         ));
                     }
                 }
+                if let Some(relay) = relay_addr {
+                    let transport = RelayTransport::bind(
+                        listen_addr,
+                        relay,
+                        secret,
+                        RelayTransportConfig::default(),
+                    )
+                    .await
+                    .map_err(HermesError::from);
+                    secret.fill(0);
+                    return HermesPort::spawn(transport?, config);
+                }
+                secret.fill(0);
                 let transport = if recv_buf_bytes.is_some() || send_buf_bytes.is_some() {
                     UdpTransport::bind_with_buffers(listen_addr, recv_buf_bytes, send_buf_bytes)
                         .await
@@ -889,8 +938,8 @@ impl PyHermesPort {
 
     /// Waits for the next authenticated & decrypted semantic packet (releasing the GIL while waiting)
     /// and returns a dict with header metadata (`source_node`, `task_id`, `sequence_id`,
-    /// `timestamp_ms`, `flags`) alongside the decoded `payload` (NumPy `ndarray` or zero-copy
-    /// [`DlpackTensor`] when `as_dlpack=True`).
+    /// `timestamp_ms`, `flags`), erasure-aware `delivery_meta`, and decoded `payload` (NumPy
+    /// `ndarray` or zero-copy [`DlpackTensor`] when `as_dlpack=True`).
     #[pyo3(signature = (timeout_ms=None, as_dlpack=false))]
     pub fn recv_packet<'py>(
         &self,
@@ -900,25 +949,32 @@ impl PyHermesPort {
     ) -> PyResult<Bound<'py, PyDict>> {
         let rt = shared_runtime()?;
         let receiver = Arc::clone(&self.receiver);
-        let packet = py
+        let received = py
             .allow_threads(|| {
                 rt.block_on(async move {
                     let mut guard = receiver.lock().await;
                     match timeout_ms {
-                        Some(ms) => guard.recv_timeout(Duration::from_millis(ms)).await,
-                        None => guard.recv().await.ok_or(HermesError::ChannelClosed),
+                        Some(ms) => guard.recv_with_meta_timeout(Duration::from_millis(ms)).await,
+                        None => guard
+                            .recv_with_meta()
+                            .await
+                            .ok_or(HermesError::ChannelClosed),
                     }
                 })
             })
             .map_err(map_hermes_err)?;
 
-        let payload = payload_to_py(py, packet.payload, as_dlpack)?;
+        let payload = payload_to_py(py, received.packet.payload, as_dlpack)?;
         let d = PyDict::new_bound(py);
-        d.set_item("source_node", PyBytes::new_bound(py, &packet.header.source_node))?;
-        d.set_item("task_id", packet.header.task_id)?;
-        d.set_item("sequence_id", packet.header.sequence_id)?;
-        d.set_item("timestamp_ms", packet.header.timestamp_ms)?;
-        d.set_item("flags", packet.header.flags)?;
+        d.set_item(
+            "source_node",
+            PyBytes::new_bound(py, &received.packet.header.source_node),
+        )?;
+        d.set_item("task_id", received.packet.header.task_id)?;
+        d.set_item("sequence_id", received.packet.header.sequence_id)?;
+        d.set_item("timestamp_ms", received.packet.header.timestamp_ms)?;
+        d.set_item("flags", received.packet.header.flags)?;
+        d.set_item("delivery_meta", delivery_meta_to_py(py, &received.meta)?)?;
         d.set_item("payload", payload)?;
         Ok(d)
     }
@@ -939,23 +995,84 @@ impl PyHermesPort {
         Ok(list)
     }
 
-    /// Returns a list of actionable Semantic Adaptive Bitrate (ABR) advice dicts per peer.
+    /// Returns a list of actionable queue- and congestion-aware Semantic ABR advice dicts per peer.
     pub fn link_advice<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty_bound(py);
         for a in self.sender.link_advice() {
-            let d = PyDict::new_bound(py);
-            d.set_item("peer_node_id", a.peer_node_id.to_vec())?;
-            d.set_item("quantize", a.quantize.as_str())?;
-            d.set_item("prefix_ratio", a.prefix_ratio)?;
-            d.set_item("fec_parity_ratio", a.fec_parity_ratio)?;
-            d.set_item("srtt_ms", a.metrics.srtt_ms)?;
-            d.set_item("jitter_ms", a.metrics.jitter_ms)?;
-            d.set_item("loss_rate", a.metrics.loss_rate)?;
-            d.set_item("outbound_backlog", a.metrics.outbound_backlog)?;
-            d.set_item("samples", a.metrics.samples)?;
-            list.append(d)?;
+            list.append(link_advice_to_py(py, a)?)?;
         }
         Ok(list)
+    }
+
+    /// Hot-updates queue- and congestion-aware Semantic ABR thresholds & weights at runtime.
+    #[pyo3(signature = (
+        moderate_loss=None,
+        severe_loss=None,
+        moderate_rtt_ms=None,
+        severe_rtt_ms=None,
+        moderate_backlog=None,
+        severe_backlog=None,
+        backlog_weight=None,
+        loss_weight=None,
+        rtt_weight=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_abr_config(
+        &self,
+        moderate_loss: Option<f32>,
+        severe_loss: Option<f32>,
+        moderate_rtt_ms: Option<f32>,
+        severe_rtt_ms: Option<f32>,
+        moderate_backlog: Option<usize>,
+        severe_backlog: Option<usize>,
+        backlog_weight: Option<f32>,
+        loss_weight: Option<f32>,
+        rtt_weight: Option<f32>,
+    ) {
+        let mut cfg = self.sender.abr_config();
+        if let Some(v) = moderate_loss {
+            cfg.moderate_loss = v;
+        }
+        if let Some(v) = severe_loss {
+            cfg.severe_loss = v;
+        }
+        if let Some(v) = moderate_rtt_ms {
+            cfg.moderate_rtt_ms = v;
+        }
+        if let Some(v) = severe_rtt_ms {
+            cfg.severe_rtt_ms = v;
+        }
+        if let Some(v) = moderate_backlog {
+            cfg.moderate_backlog = v;
+        }
+        if let Some(v) = severe_backlog {
+            cfg.severe_backlog = v;
+        }
+        if let Some(v) = backlog_weight {
+            cfg.backlog_weight = v;
+        }
+        if let Some(v) = loss_weight {
+            cfg.loss_weight = v;
+        }
+        if let Some(v) = rtt_weight {
+            cfg.rtt_weight = v;
+        }
+        self.sender.set_abr_config(cfg);
+    }
+
+    /// Computes a single **RQ-NAC** coverage-quantile multicast Semantic ABR advice dict across
+    /// all connected peers (`coverage_quantile` in `(0.0, 1.0]`, default `0.9`), or `None` if no
+    /// peers are connected.
+    #[pyo3(signature = (coverage_quantile=0.9))]
+    pub fn multicast_link_advice<'py>(
+        &self,
+        py: Python<'py>,
+        coverage_quantile: f32,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.sender.multicast_link_advice(coverage_quantile) {
+            Some(a) => Ok(Some(link_advice_to_py(py, a)?)),
+            None => Ok(None),
+        }
     }
 
     /// Returns a dictionary of packet throughput, active peers, and security drop counters.
@@ -982,8 +1099,44 @@ impl PyHermesPort {
         dict.set_item("peers_evicted_timeout", snap.peers_evicted_timeout)?;
         dict.set_item("packets_skipped_routing", snap.packets_skipped_routing)?;
         dict.set_item("key_rotations_completed", snap.key_rotations_completed)?;
+        dict.set_item("peer_migrations", snap.peer_migrations)?;
         Ok(dict)
     }
+}
+
+fn link_advice_to_py<'py>(py: Python<'py>, a: LinkAdvice) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("peer_node_id", a.peer_node_id.to_vec())?;
+    d.set_item("quantize", a.quantize.as_str())?;
+    d.set_item("prefix_ratio", a.prefix_ratio)?;
+    d.set_item("fec_parity_ratio", a.fec_parity_ratio)?;
+    d.set_item("congestion_score", a.congestion_score)?;
+    d.set_item("srtt_ms", a.metrics.srtt_ms)?;
+    d.set_item("jitter_ms", a.metrics.jitter_ms)?;
+    d.set_item("loss_rate", a.metrics.loss_rate)?;
+    d.set_item("outbound_backlog", a.metrics.outbound_backlog)?;
+    d.set_item("samples", a.metrics.samples)?;
+    Ok(d)
+}
+
+fn delivery_meta_to_py<'py>(py: Python<'py>, meta: &DeliveryMeta) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("is_partial", meta.is_partial)?;
+    d.set_item("received_prefix_bytes", meta.received_prefix_bytes)?;
+    d.set_item("total_payload_bytes", meta.total_payload_bytes)?;
+    d.set_item("received_prefix_ratio", meta.received_prefix_ratio())?;
+    d.set_item("received_fragments", meta.received_fragments)?;
+    d.set_item("total_fragments", meta.total_fragments)?;
+    d.set_item(
+        "contiguous_prefix_fragments",
+        meta.contiguous_prefix_fragments,
+    )?;
+    d.set_item("fec_recovered_fragments", meta.fec_recovered_fragments)?;
+    d.set_item(
+        "missing_fragment_indices",
+        meta.missing_fragment_indices.clone(),
+    )?;
+    Ok(d)
 }
 
 fn peer_event_to_py<'py>(py: Python<'py>, event: PeerEvent) -> PyResult<Bound<'py, PyDict>> {
@@ -1042,6 +1195,16 @@ fn peer_event_to_py<'py>(py: Python<'py>, event: PeerEvent) -> PyResult<Bound<'p
             d.set_item("kind", "removed")?;
             d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
             d.set_item("peer_addr", peer_addr)?;
+        }
+        PeerEvent::AddressMigrated {
+            node_id,
+            old_addr,
+            new_addr,
+        } => {
+            d.set_item("kind", "address_migrated")?;
+            d.set_item("node_id", PyBytes::new_bound(py, &node_id))?;
+            d.set_item("old_addr", old_addr)?;
+            d.set_item("new_addr", new_addr)?;
         }
         _ => {
             d.set_item("kind", "unknown")?;
@@ -1320,11 +1483,95 @@ impl PyLanDiscovery {
     }
 }
 
+/// Lightweight zero-knowledge Ed25519-authenticated UDP relay server exposed to Python.
+#[pyclass(name = "PyRelayServer")]
+pub struct PyRelayServer {
+    local_addr: String,
+    inner: Mutex<Option<RelayServer>>,
+}
+
+#[pymethods]
+impl PyRelayServer {
+    /// Binds and starts a zero-knowledge UDP relay server on `listen_addr` (e.g. `"127.0.0.1:0"`).
+    #[new]
+    #[pyo3(signature = (listen_addr="127.0.0.1:0", registration_ttl_ms=60000, max_clock_drift_ms=30000))]
+    pub fn new(
+        listen_addr: &str,
+        registration_ttl_ms: u64,
+        max_clock_drift_ms: u64,
+    ) -> PyResult<Self> {
+        let rt = shared_runtime()?;
+        let cfg = RelayServerConfig {
+            max_clock_drift_ms,
+            registration_ttl: Duration::from_millis(registration_ttl_ms),
+            ..RelayServerConfig::default()
+        };
+        let server = rt
+            .block_on(RelayServer::bind(listen_addr, cfg))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            local_addr: server.local_addr().to_string(),
+            inner: Mutex::new(Some(server)),
+        })
+    }
+
+    /// Local bound UDP address of this relay server.
+    #[getter]
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    /// Returns a dictionary of relay registration and ciphertext forwarding counters.
+    pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let snap = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("RelayServer lock poisoned"))?
+            .as_ref()
+            .map(RelayServer::stats)
+            .unwrap_or_default();
+        let d = PyDict::new_bound(py);
+        d.set_item("registrations_accepted", snap.registrations_accepted)?;
+        d.set_item("registrations_rejected", snap.registrations_rejected)?;
+        d.set_item("frames_forwarded", snap.frames_forwarded)?;
+        d.set_item("frames_dropped_unroutable", snap.frames_dropped_unroutable)?;
+        d.set_item("active_peers", snap.active_peers)?;
+        Ok(d)
+    }
+
+    /// Returns a list of currently registered 32-byte Ed25519 peer `NodeId` bytes.
+    pub fn registered_peers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let peers = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("RelayServer lock poisoned"))?
+            .as_ref()
+            .map(RelayServer::registered_peers)
+            .unwrap_or_default();
+        let list = PyList::empty_bound(py);
+        for id in peers {
+            list.append(PyBytes::new_bound(py, &id))?;
+        }
+        Ok(list)
+    }
+
+    /// Stops the background relay server immediately.
+    pub fn stop(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("RelayServer lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHermesPort>()?;
     m.add_class::<PySemanticGate>()?;
     m.add_class::<PyLanDiscovery>()?;
+    m.add_class::<PyRelayServer>()?;
     m.add_class::<DlpackTensor>()?;
     m.add_class::<PyPeerEventStream>()?;
     m.add_function(wrap_pyfunction!(compute_kb_hash, m)?)?;

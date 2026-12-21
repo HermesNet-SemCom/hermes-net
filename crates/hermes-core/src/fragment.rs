@@ -170,7 +170,8 @@ pub fn split_payload_into_fragments(
     Ok(out)
 }
 
-/// Outcome of reassembling a fragmented [`SemanticPacket`], including partial-delivery and FEC telemetry.
+/// Outcome of reassembling a fragmented [`SemanticPacket`], including erasure-aware byte
+/// boundaries, missing fragment indices, and FEC recovery telemetry.
 #[derive(Debug, Clone)]
 pub struct ReassembledPacket {
     /// Reconstructed semantic packet (complete or zero-filled tail when `is_partial` is `true`).
@@ -181,8 +182,14 @@ pub struct ReassembledPacket {
     pub total_fragments: u16,
     /// Length of the contiguous leading fragment prefix (`0..k`) intact at delivery time.
     pub contiguous_prefix_fragments: u16,
+    /// Exact byte length of the intact contiguous leading prefix in the serialized payload.
+    pub received_prefix_bytes: usize,
+    /// Total serialized payload byte length expected by the sender.
+    pub total_payload_bytes: usize,
     /// Number of missing prefix fragments reconstructed via Prefix UEP-FEC without retransmission.
     pub fec_recovered_fragments: u16,
+    /// Exact sorted indices of fragments missing at delivery time (empty when complete).
+    pub missing_fragment_indices: Vec<u16>,
     /// `true` if delivered via [`DeliveryPolicy::PrefixPartial`] with missing trailing fragments.
     pub is_partial: bool,
 }
@@ -194,11 +201,15 @@ struct FecGroupState {
     chunk_size: usize,
 }
 
+/// Sentinel value in `InFlightMessage::frag_slots` denoting a not-yet-received fragment.
+const FRAG_MISSING: u32 = u32::MAX;
+
 struct InFlightMessage {
     first_header: PacketHeader,
     frag_total: u16,
     received_count: u16,
-    received_flags: Vec<bool>,
+    /// Compact per-fragment presence + byte-length table (`FRAG_MISSING` = absent; otherwise len).
+    frag_slots: Vec<u32>,
     buffer: Vec<u8>,
     created_at: Instant,
     fec: Option<FecGroupState>,
@@ -206,11 +217,32 @@ struct InFlightMessage {
 }
 
 impl InFlightMessage {
+    #[inline]
+    fn is_present(&self, idx: usize) -> bool {
+        self.frag_slots[idx] != FRAG_MISSING
+    }
+
     fn contiguous_prefix_len(&self) -> u16 {
-        self.received_flags
+        self.frag_slots
             .iter()
-            .take_while(|&&present| present)
+            .take_while(|&&slot| slot != FRAG_MISSING)
             .count() as u16
+    }
+
+    fn contiguous_prefix_bytes(&self, prefix_frags: u16) -> usize {
+        self.frag_slots[..prefix_frags as usize]
+            .iter()
+            .map(|&n| n as usize)
+            .sum::<usize>()
+            .min(self.buffer.len())
+    }
+
+    fn missing_indices(&self) -> Vec<u16> {
+        self.frag_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &slot)| (slot == FRAG_MISSING).then_some(idx as u16))
+            .collect()
     }
 
     /// Attempts systematic GF(2⁸) Reed-Solomon recovery over the protected leading prefix `0..k`.
@@ -219,7 +251,10 @@ impl InFlightMessage {
             return Ok(0);
         };
         let k = fec.protected_data_shards as usize;
-        let present_data = self.received_flags[..k].iter().filter(|&&b| b).count();
+        let present_data = self.frag_slots[..k]
+            .iter()
+            .filter(|&&slot| slot != FRAG_MISSING)
+            .count();
         if present_data == k {
             // Protected prefix is already completely intact; free parity storage early.
             self.fec = None;
@@ -233,7 +268,7 @@ impl InFlightMessage {
         let total_len = self.buffer.len();
         let mut data_shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k);
         for d in 0..k {
-            if self.received_flags[d] {
+            if self.is_present(d) {
                 let start = d * chunk_size;
                 let end = (start + chunk_size).min(total_len);
                 let mut padded = vec![0u8; chunk_size];
@@ -255,13 +290,13 @@ impl InFlightMessage {
         let recovered_count = rs_recover_data(&mut data_shards, &parity_refs, chunk_size)?;
         let mut newly_written = 0u16;
         for (d, shard_opt) in data_shards.into_iter().enumerate() {
-            if !self.received_flags[d] {
+            if !self.is_present(d) {
                 let shard = shard_opt.expect("recovered by RS");
                 let start = d * chunk_size;
                 let end = (start + chunk_size).min(total_len);
                 let valid_len = end - start;
                 self.buffer[start..end].copy_from_slice(&shard[..valid_len]);
-                self.received_flags[d] = true;
+                self.frag_slots[d] = valid_len as u32;
                 self.received_count += 1;
                 self.fec_recovered_fragments += 1;
                 newly_written += 1;
@@ -318,6 +353,7 @@ impl ReassemblyBuffer {
         }
 
         let completed = self.inflight.remove(&msg_id).expect("present");
+        let total_payload_bytes = completed.buffer.len();
         let payload = SemanticPayload::decode(Bytes::from(completed.buffer))?;
         let mut header = completed.first_header;
         // Strip internal wire-framing bits before handing the reassembled packet upstream.
@@ -327,7 +363,10 @@ impl ReassemblyBuffer {
             received_fragments: completed.received_count,
             total_fragments: completed.frag_total,
             contiguous_prefix_fragments: completed.frag_total,
+            received_prefix_bytes: total_payload_bytes,
+            total_payload_bytes,
             fec_recovered_fragments: completed.fec_recovered_fragments,
+            missing_fragment_indices: Vec::new(),
             is_partial: false,
         }))
     }
@@ -351,7 +390,7 @@ impl ReassemblyBuffer {
             first_header: wire_header.clone(),
             frag_total: fh.frag_total,
             received_count: 0,
-            received_flags: vec![false; fh.frag_total as usize],
+            frag_slots: vec![FRAG_MISSING; fh.frag_total as usize],
             buffer: vec![0u8; total_len],
             created_at: now,
             fec: None,
@@ -367,11 +406,11 @@ impl ReassemblyBuffer {
         }
 
         let idx = fh.frag_idx as usize;
-        if !entry.received_flags[idx] {
+        if !entry.is_present(idx) {
             let start = fh.frag_offset as usize;
             let end = start + chunk.len();
             entry.buffer[start..end].copy_from_slice(&chunk);
-            entry.received_flags[idx] = true;
+            entry.frag_slots[idx] = chunk.len() as u32;
             entry.received_count += 1;
         }
 
@@ -400,7 +439,7 @@ impl ReassemblyBuffer {
             first_header: wire_header.clone(),
             frag_total: ph.frag_total,
             received_count: 0,
-            received_flags: vec![false; ph.frag_total as usize],
+            frag_slots: vec![FRAG_MISSING; ph.frag_total as usize],
             buffer: vec![0u8; total_len],
             created_at: now,
             fec: None,
@@ -416,7 +455,10 @@ impl ReassemblyBuffer {
 
         let k = ph.protected_data_shards as usize;
         // If protected prefix is already completely received, no parity work is needed.
-        if entry.received_flags[..k].iter().all(|&present| present) {
+        if entry.frag_slots[..k]
+            .iter()
+            .all(|&slot| slot != FRAG_MISSING)
+        {
             return self.finalize_if_complete(ph.msg_id);
         }
 
@@ -451,6 +493,9 @@ impl ReassemblyBuffer {
     /// `LatentTensor` messages whose leading contiguous prefix meets `min_prefix_ratio` are
     /// delivered with missing trailing bytes zero-filled instead of discarded.
     pub fn flush_expired(&mut self, now: Instant) -> Vec<ReassembledPacket> {
+        if self.inflight.is_empty() {
+            return Vec::new();
+        }
         let timeout = match self.policy {
             DeliveryPolicy::CompleteOnly { assembly_timeout }
             | DeliveryPolicy::PrefixPartial {
@@ -482,6 +527,9 @@ impl ReassemblyBuffer {
                 let prefix_len = entry.contiguous_prefix_len();
                 let ratio = (prefix_len as f32) / (entry.frag_total as f32);
                 if prefix_len >= 1 && ratio >= min_prefix_ratio {
+                    let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
+                    let total_payload_bytes = entry.buffer.len();
+                    let missing_fragment_indices = entry.missing_indices();
                     // Attempt decoding the buffer (leading fragment 0 contains the 14-byte
                     // LatentTensor header; missing trailing fragments remain zero-filled).
                     if let Ok(payload @ SemanticPayload::LatentTensor { .. }) =
@@ -494,7 +542,10 @@ impl ReassemblyBuffer {
                             received_fragments: entry.received_count,
                             total_fragments: entry.frag_total,
                             contiguous_prefix_fragments: prefix_len,
+                            received_prefix_bytes,
+                            total_payload_bytes,
                             fec_recovered_fragments: entry.fec_recovered_fragments,
+                            missing_fragment_indices,
                             is_partial: true,
                         });
                     }

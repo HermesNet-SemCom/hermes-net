@@ -5,6 +5,7 @@ from ._native import (
     PyHermesPort,
     PyLanDiscovery,
     PyPeerEventStream,
+    PyRelayServer,
     PySemanticGate,
     compute_kb_hash,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "PyHermesPort",
     "PyLanDiscovery",
     "PyPeerEventStream",
+    "PyRelayServer",
     "PySemanticGate",
     "SemanticAgentBus",
     "compute_kb_hash",

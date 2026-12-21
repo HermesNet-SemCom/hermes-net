@@ -108,6 +108,28 @@ pub struct LinkMetrics {
     pub samples: u64,
 }
 
+impl LinkMetrics {
+    /// Constructs a [`LinkMetrics`] snapshot (useful for offline ABR testing and simulations).
+    #[inline]
+    pub fn new(
+        peer_node_id: [u8; 32],
+        srtt_ms: f32,
+        jitter_ms: f32,
+        loss_rate: f32,
+        outbound_backlog: usize,
+        samples: u64,
+    ) -> Self {
+        Self {
+            peer_node_id,
+            srtt_ms,
+            jitter_ms,
+            loss_rate,
+            outbound_backlog,
+            samples,
+        }
+    }
+}
+
 /// Recommended tensor quantization tier computed by [`LinkAdvice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -131,6 +153,49 @@ impl RecommendedQuantize {
     }
 }
 
+/// Configurable thresholds and weights for queue- and congestion-aware Semantic ABR.
+///
+/// Inspired by **Queue-Aware SemCom** (*arXiv:2605.05514*, Sagduyu & Erpek, 2026), combining
+/// local outbound scheduler backlog (`Q_k`) with RTT/jitter and peer-reported packet loss lets
+/// semantic encoders downshift representation cost *before* queue buildup causes delay blow-up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueAwareAbrConfig {
+    /// Loss rate fraction triggering moderate compression (`FP16`, default `0.02`).
+    pub moderate_loss: f32,
+    /// Loss rate fraction triggering aggressive compression (`QINT8`, default `0.10`).
+    pub severe_loss: f32,
+    /// EWMA RTT in ms triggering moderate compression (default `50.0`).
+    pub moderate_rtt_ms: f32,
+    /// EWMA RTT in ms triggering aggressive compression (default `150.0`).
+    pub severe_rtt_ms: f32,
+    /// Outbound scheduler backlog triggering moderate compression (default `4`).
+    pub moderate_backlog: usize,
+    /// Outbound scheduler backlog triggering aggressive compression (default `16`).
+    pub severe_backlog: usize,
+    /// Relative weight assigned to normalized outbound backlog pressure (default `0.45`).
+    pub backlog_weight: f32,
+    /// Relative weight assigned to normalized loss-rate pressure (default `0.35`).
+    pub loss_weight: f32,
+    /// Relative weight assigned to normalized RTT+jitter pressure (default `0.20`).
+    pub rtt_weight: f32,
+}
+
+impl Default for QueueAwareAbrConfig {
+    fn default() -> Self {
+        Self {
+            moderate_loss: 0.02,
+            severe_loss: 0.10,
+            moderate_rtt_ms: 50.0,
+            severe_rtt_ms: 150.0,
+            moderate_backlog: 4,
+            severe_backlog: 16,
+            backlog_weight: 0.45,
+            loss_weight: 0.35,
+            rtt_weight: 0.20,
+        }
+    }
+}
+
 /// Actionable cross-layer Semantic Adaptive Bitrate (ABR) recommendation for upper neural encoders.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -143,31 +208,112 @@ pub struct LinkAdvice {
     pub prefix_ratio: f32,
     /// Recommended Prefix UEP-FEC parity ratio (`0.0..=0.5`).
     pub fec_parity_ratio: f32,
+    /// Continuous normalized congestion pressure score in `[0.0, 1.0]` combining outbound queue
+    /// backlog, packet loss, and RTT/jitter.
+    pub congestion_score: f32,
     /// Underlying measured [`LinkMetrics`] snapshot backing this recommendation.
     pub metrics: LinkMetrics,
 }
 
-/// Computes actionable [`LinkAdvice`] from a [`LinkMetrics`] snapshot.
+/// Computes actionable [`LinkAdvice`] from a [`LinkMetrics`] snapshot using default
+/// [`QueueAwareAbrConfig`] thresholds.
 pub fn compute_link_advice(metrics: LinkMetrics) -> LinkAdvice {
-    let (quantize, prefix_ratio, fec_parity_ratio) =
-        if metrics.loss_rate >= 0.10 || metrics.outbound_backlog >= 16 || metrics.srtt_ms >= 150.0 {
-            (RecommendedQuantize::QInt8, 0.50, 0.50)
-        } else if metrics.loss_rate >= 0.02
-            || metrics.outbound_backlog >= 4
-            || metrics.srtt_ms >= 50.0
-        {
-            (RecommendedQuantize::Fp16, 0.75, 0.25)
-        } else {
-            (RecommendedQuantize::Fp32, 1.0, 0.0)
-        };
+    compute_link_advice_with_config(metrics, QueueAwareAbrConfig::default())
+}
+
+/// Computes actionable queue- and congestion-aware [`LinkAdvice`] using explicit
+/// [`QueueAwareAbrConfig`] thresholds and weights.
+pub fn compute_link_advice_with_config(
+    metrics: LinkMetrics,
+    config: QueueAwareAbrConfig,
+) -> LinkAdvice {
+    let loss_rate = if metrics.loss_rate.is_finite() {
+        metrics.loss_rate.max(0.0)
+    } else {
+        0.0
+    };
+    let srtt_ms = if metrics.srtt_ms.is_finite() {
+        metrics.srtt_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let jitter_ms = if metrics.jitter_ms.is_finite() {
+        metrics.jitter_ms.max(0.0)
+    } else {
+        0.0
+    };
+
+    let loss_p = (loss_rate / config.severe_loss.max(1e-4)).clamp(0.0, 1.0);
+    let backlog_p =
+        (metrics.outbound_backlog as f32 / config.severe_backlog.max(1) as f32).clamp(0.0, 1.0);
+    let rtt_p = ((srtt_ms + 0.5 * jitter_ms) / config.severe_rtt_ms.max(1.0)).clamp(0.0, 1.0);
+
+    let bw = config.backlog_weight.max(0.0);
+    let lw = config.loss_weight.max(0.0);
+    let rw = config.rtt_weight.max(0.0);
+    let w_sum = (bw + lw + rw).max(1e-4);
+    let congestion_score = ((bw * backlog_p + lw * loss_p + rw * rtt_p) / w_sum).clamp(0.0, 1.0);
+
+    let (quantize, prefix_ratio, fec_parity_ratio) = if loss_rate >= config.severe_loss
+        || metrics.outbound_backlog >= config.severe_backlog
+        || srtt_ms >= config.severe_rtt_ms
+        || congestion_score >= 0.70
+    {
+        (RecommendedQuantize::QInt8, 0.50, 0.50)
+    } else if loss_rate >= config.moderate_loss
+        || metrics.outbound_backlog >= config.moderate_backlog
+        || srtt_ms >= config.moderate_rtt_ms
+        || congestion_score >= 0.30
+    {
+        (RecommendedQuantize::Fp16, 0.75, 0.25)
+    } else {
+        (RecommendedQuantize::Fp32, 1.0, 0.0)
+    };
 
     LinkAdvice {
         peer_node_id: metrics.peer_node_id,
         quantize,
         prefix_ratio,
         fec_parity_ratio,
+        congestion_score,
         metrics,
     }
+}
+
+/// Aggregates per-peer [`LinkMetrics`] into a single multicast [`LinkAdvice`] targeting the
+/// **RQ-NAC** (*arXiv:2610.10886*) receiver coverage quantile `coverage_quantile` in `(0.0, 1.0]`.
+///
+/// Uses linear-time `O(N)` selection (`select_nth_unstable_by`) to pick the
+/// `ceil(coverage_quantile * N)`-th peer ranked from healthiest to most congested, preventing a
+/// single extreme outlier from throttling the entire multicast group while protecting the target
+/// coverage ratio.
+pub fn compute_multicast_link_advice(
+    metrics: &[LinkMetrics],
+    coverage_quantile: f32,
+    config: QueueAwareAbrConfig,
+) -> Option<LinkAdvice> {
+    if metrics.is_empty() {
+        return None;
+    }
+    let mut advices: Vec<LinkAdvice> = metrics
+        .iter()
+        .copied()
+        .map(|m| compute_link_advice_with_config(m, config))
+        .collect();
+    let q = if coverage_quantile.is_finite() {
+        coverage_quantile.clamp(0.01, 1.0)
+    } else {
+        1.0
+    };
+    let idx = (((q * advices.len() as f32).ceil() as usize).saturating_sub(1))
+        .min(advices.len() - 1);
+    let (_, chosen, _) = advices.select_nth_unstable_by(idx, |a, b| {
+        a.congestion_score
+            .total_cmp(&b.congestion_score)
+            .then_with(|| a.metrics.loss_rate.total_cmp(&b.metrics.loss_rate))
+            .then_with(|| a.metrics.srtt_ms.total_cmp(&b.metrics.srtt_ms))
+    });
+    Some(*chosen)
 }
 
 /// Per-peer passive sequence-loss & active EWMA RTT tracker owned by `PortDriver`.
