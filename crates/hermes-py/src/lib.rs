@@ -210,7 +210,9 @@ impl PyHermesPort {
         recv_buf_bytes=None,
         send_buf_bytes=None,
         relay_addr=None,
-        shm_ring_capacity=None
+        shm_ring_capacity=None,
+        direct_upgrade_interval_ms=Some(2000),
+        direct_fallback_timeout_ms=Some(4000)
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -244,6 +246,8 @@ impl PyHermesPort {
         send_buf_bytes: Option<usize>,
         relay_addr: Option<String>,
         shm_ring_capacity: Option<usize>,
+        direct_upgrade_interval_ms: Option<u64>,
+        direct_fallback_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
@@ -298,7 +302,9 @@ impl PyHermesPort {
                 subscription_sync_interval_ms.map(Duration::from_millis),
             )
             .with_fragment_pacing(pacing)
-            .with_key_rotation(key_rotation);
+            .with_key_rotation(key_rotation)
+            .with_direct_upgrade_interval(direct_upgrade_interval_ms.map(Duration::from_millis))
+            .with_direct_fallback_timeout(direct_fallback_timeout_ms.map(Duration::from_millis));
 
         if let Some(prefix_ratio) = fec_prefix_ratio {
             config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
@@ -1100,7 +1106,14 @@ impl PyHermesPort {
         dict.set_item("packets_skipped_routing", snap.packets_skipped_routing)?;
         dict.set_item("key_rotations_completed", snap.key_rotations_completed)?;
         dict.set_item("peer_migrations", snap.peer_migrations)?;
+        dict.set_item("direct_upgrades_completed", snap.direct_upgrades_completed)?;
         Ok(dict)
+    }
+
+    /// Renders live port counters, queue backlog, and per-peer telemetry in zero-dependency
+    /// Prometheus / OpenMetrics 1.0 text exposition format.
+    pub fn render_openmetrics(&self) -> String {
+        self.sender.render_openmetrics()
     }
 }
 
@@ -1553,6 +1566,18 @@ impl PyRelayServer {
             list.append(PyBytes::new_bound(py, &id))?;
         }
         Ok(list)
+    }
+
+    /// Renders relay counters in Prometheus / OpenMetrics 1.0 text exposition format.
+    pub fn render_openmetrics(&self) -> PyResult<String> {
+        let text = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("RelayServer lock poisoned"))?
+            .as_ref()
+            .map(RelayServer::render_openmetrics)
+            .unwrap_or_default();
+        Ok(text)
     }
 
     /// Stops the background relay server immediately.

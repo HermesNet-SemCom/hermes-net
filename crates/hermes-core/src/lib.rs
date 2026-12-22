@@ -71,6 +71,7 @@ pub mod discovery;
 pub mod error;
 pub mod fec;
 pub mod fragment;
+pub mod observability;
 pub mod packet;
 pub mod port;
 pub mod quantize;
@@ -80,7 +81,8 @@ pub use aois::{
     cosine_similarity_f32, GateDecision, OutboundQueuePolicy, SemanticGate, SemanticGateConfig,
 };
 pub use control::{
-    ControlFrame, ControlMessage, ControlSubType, MAX_OPAQUE_CONTROL_PAYLOAD, MAX_SUBSCRIBED_TASKS,
+    ControlFrame, ControlMessage, ControlSubType, MAX_ENDPOINT_CANDIDATES,
+    MAX_ENDPOINT_CANDIDATE_LEN, MAX_OPAQUE_CONTROL_PAYLOAD, MAX_SUBSCRIBED_TASKS,
 };
 pub use discovery::{
     DiscoveredPeer, DiscoveryBeacon, LanDiscovery, LanDiscoveryConfig, LanDiscoveryStats,
@@ -97,6 +99,7 @@ pub use fragment::{
     ReassemblyBuffer, DEFAULT_MAX_FRAGMENT_PAYLOAD, FRAGMENT_HEADER_LEN,
     MAX_FRAGMENTS_PER_MESSAGE,
 };
+pub use observability::render_port_openmetrics;
 pub use packet::{
     PacketHeader, SemanticPacket, SemanticPayload, CURRENT_VERSION, DTYPE_FP16, DTYPE_FP16_PREFIX,
     DTYPE_FP32, DTYPE_FP32_PREFIX, DTYPE_INT8, DTYPE_QINT8_SYM, FLAG_COMPRESSED,

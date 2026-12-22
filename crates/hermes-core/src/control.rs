@@ -22,6 +22,12 @@ pub const MAX_SUBSCRIBED_TASKS: usize = 256;
 /// Maximum opaque control payload size in bytes (`1 + 2 + 2 + 1152 = 1157` bytes, single-MTU safe).
 pub const MAX_OPAQUE_CONTROL_PAYLOAD: usize = 1152;
 
+/// Maximum number of direct candidate addresses advertised in a single [`ControlFrame::EndpointOffer`].
+pub const MAX_ENDPOINT_CANDIDATES: usize = 8;
+
+/// Maximum UTF-8 byte length of a single candidate address string in [`ControlFrame::EndpointOffer`].
+pub const MAX_ENDPOINT_CANDIDATE_LEN: usize = 96;
+
 /// Wire subtype discriminant for encrypted [`ControlFrame`] messages.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +39,10 @@ pub enum ControlSubType {
     PeerHeartbeat = 0x02,
     /// Authenticated opaque application control channel (`0x03`).
     OpaqueControl = 0x03,
+    /// Direct-routable endpoint candidate advertisement for UDP NAT hole-punching (`0x04`).
+    EndpointOffer = 0x04,
+    /// Direct P2P reachability probe / acknowledgement (`0x05`).
+    DirectProbe = 0x05,
 }
 
 impl ControlSubType {
@@ -42,6 +52,8 @@ impl ControlSubType {
             0x01 => Ok(Self::SubscriptionSync),
             0x02 => Ok(Self::PeerHeartbeat),
             0x03 => Ok(Self::OpaqueControl),
+            0x04 => Ok(Self::EndpointOffer),
+            0x05 => Ok(Self::DirectProbe),
             other => Err(HermesError::MalformedPacket(format!(
                 "unknown control frame subtype: 0x{other:02X}"
             ))),
@@ -70,6 +82,20 @@ pub enum ControlFrame {
         /// Opaque binary control payload (at most [`MAX_OPAQUE_CONTROL_PAYLOAD`] bytes).
         payload: Bytes,
     },
+    /// Advertises direct-routable UDP candidate addresses (`IP:port`) over an encrypted relay link
+    /// so peers can punch NAT pinholes and upgrade to direct P2P (`0x04`).
+    EndpointOffer {
+        /// Candidate `"IP:port"` addresses (at most [`MAX_ENDPOINT_CANDIDATES`]).
+        candidates: Vec<String>,
+    },
+    /// Authenticated direct P2P probe/acknowledgement used to punch NAT pinholes and confirm
+    /// bidirectional direct reachability (`0x05`).
+    DirectProbe {
+        /// Caller-selected probe nonce echoed in the acknowledgement.
+        probe_nonce: u64,
+        /// `false` for an outbound hole-punch probe, `true` for the direct acknowledgement reply.
+        is_ack: bool,
+    },
 }
 
 impl ControlFrame {
@@ -80,6 +106,8 @@ impl ControlFrame {
             Self::SubscriptionSync { .. } => ControlSubType::SubscriptionSync,
             Self::PeerHeartbeat { .. } => ControlSubType::PeerHeartbeat,
             Self::OpaqueControl { .. } => ControlSubType::OpaqueControl,
+            Self::EndpointOffer { .. } => ControlSubType::EndpointOffer,
+            Self::DirectProbe { .. } => ControlSubType::DirectProbe,
         }
     }
 
@@ -122,6 +150,39 @@ impl ControlFrame {
                 buf.put_u16(*channel_id);
                 buf.put_u16(payload.len() as u16);
                 buf.put_slice(payload);
+                Ok(buf.freeze())
+            }
+            Self::EndpointOffer { candidates } => {
+                if candidates.len() > MAX_ENDPOINT_CANDIDATES {
+                    return Err(HermesError::MalformedPacket(format!(
+                        "EndpointOffer candidate count {} exceeds cap {MAX_ENDPOINT_CANDIDATES}",
+                        candidates.len()
+                    )));
+                }
+                let total_len: usize = 2 + candidates.iter().map(|c| 1 + c.len()).sum::<usize>();
+                let mut buf = BytesMut::with_capacity(total_len);
+                buf.put_u8(ControlSubType::EndpointOffer as u8);
+                buf.put_u8(candidates.len() as u8);
+                for cand in candidates {
+                    if cand.is_empty() || cand.len() > MAX_ENDPOINT_CANDIDATE_LEN {
+                        return Err(HermesError::MalformedPacket(format!(
+                            "EndpointOffer candidate length {} out of bounds (1..={MAX_ENDPOINT_CANDIDATE_LEN})",
+                            cand.len()
+                        )));
+                    }
+                    buf.put_u8(cand.len() as u8);
+                    buf.put_slice(cand.as_bytes());
+                }
+                Ok(buf.freeze())
+            }
+            Self::DirectProbe {
+                probe_nonce,
+                is_ack,
+            } => {
+                let mut buf = BytesMut::with_capacity(10);
+                buf.put_u8(ControlSubType::DirectProbe as u8);
+                buf.put_u8(u8::from(*is_ack));
+                buf.put_u64(*probe_nonce);
                 Ok(buf.freeze())
             }
         }
@@ -208,6 +269,78 @@ impl ControlFrame {
                     payload: bytes.slice(5..expected),
                 })
             }
+            ControlSubType::EndpointOffer => {
+                if bytes.len() < 2 {
+                    return Err(HermesError::BufferTooShort {
+                        expected: 2,
+                        actual: bytes.len(),
+                    });
+                }
+                let count = bytes[1] as usize;
+                if count > MAX_ENDPOINT_CANDIDATES {
+                    return Err(HermesError::MalformedPacket(format!(
+                        "EndpointOffer count {count} exceeds cap {MAX_ENDPOINT_CANDIDATES}"
+                    )));
+                }
+                let mut offset = 2usize;
+                let mut candidates = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if offset >= bytes.len() {
+                        return Err(HermesError::BufferTooShort {
+                            expected: offset + 1,
+                            actual: bytes.len(),
+                        });
+                    }
+                    let clen = bytes[offset] as usize;
+                    offset += 1;
+                    if clen == 0 || clen > MAX_ENDPOINT_CANDIDATE_LEN {
+                        return Err(HermesError::MalformedPacket(format!(
+                            "EndpointOffer candidate length {clen} out of bounds"
+                        )));
+                    }
+                    if offset + clen > bytes.len() {
+                        return Err(HermesError::BufferTooShort {
+                            expected: offset + clen,
+                            actual: bytes.len(),
+                        });
+                    }
+                    let s = std::str::from_utf8(&bytes[offset..offset + clen]).map_err(|err| {
+                        HermesError::MalformedPacket(format!("EndpointOffer invalid UTF-8: {err}"))
+                    })?;
+                    candidates.push(s.to_string());
+                    offset += clen;
+                }
+                if offset != bytes.len() {
+                    return Err(HermesError::MalformedPacket(format!(
+                        "EndpointOffer trailing bytes: expected {offset}, got {}",
+                        bytes.len()
+                    )));
+                }
+                Ok(Self::EndpointOffer { candidates })
+            }
+            ControlSubType::DirectProbe => {
+                const PROBE_LEN: usize = 10;
+                if bytes.len() != PROBE_LEN {
+                    return Err(HermesError::MalformedPacket(format!(
+                        "DirectProbe length mismatch: expected {PROBE_LEN}, got {}",
+                        bytes.len()
+                    )));
+                }
+                let is_ack = match bytes[1] {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(HermesError::MalformedPacket(format!(
+                            "DirectProbe invalid is_ack byte {other}"
+                        )));
+                    }
+                };
+                let probe_nonce = u64::from_be_bytes(bytes[2..10].try_into().expect("8 bytes"));
+                Ok(Self::DirectProbe {
+                    probe_nonce,
+                    is_ack,
+                })
+            }
         }
     }
 }
@@ -285,5 +418,32 @@ mod tests {
 
         // Unknown subtype rejected
         assert!(ControlFrame::decode(Bytes::from_static(&[0x99, 0x00, 0x00])).is_err());
+    }
+
+    #[test]
+    fn endpoint_offer_and_direct_probe_roundtrip_and_bounds() {
+        let offer = ControlFrame::EndpointOffer {
+            candidates: vec![
+                "203.0.113.5:51422".to_string(),
+                "192.168.1.12:51422".to_string(),
+            ],
+        };
+        let encoded = offer.encode().expect("encode offer");
+        assert_eq!(ControlFrame::decode(encoded).expect("decode offer"), offer);
+
+        let too_many = ControlFrame::EndpointOffer {
+            candidates: (0..=MAX_ENDPOINT_CANDIDATES)
+                .map(|i| format!("127.0.0.1:{}", 5000 + i))
+                .collect(),
+        };
+        assert!(too_many.encode().is_err());
+
+        let probe = ControlFrame::DirectProbe {
+            probe_nonce: 0xDEAD_BEEF_CAFE_0001,
+            is_ack: true,
+        };
+        let pwire = probe.encode().expect("encode probe");
+        assert_eq!(pwire.len(), 10);
+        assert_eq!(ControlFrame::decode(pwire).expect("decode probe"), probe);
     }
 }

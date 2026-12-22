@@ -476,6 +476,13 @@ pub struct HermesPortConfig {
     /// Queue- and congestion-aware Semantic ABR thresholds used by `link_advice()` and
     /// `multicast_link_advice()` (defaults to [`QueueAwareAbrConfig::default`]).
     pub abr_config: QueueAwareAbrConfig,
+    /// Interval between automatic encrypted NAT hole-punching / relay-to-direct P2P upgrade
+    /// attempts when a peer is connected over a `"relay://"` path (default `Some(2s)`).
+    /// Set to `None` to keep relayed sessions strictly on the relay path.
+    pub direct_upgrade_interval: Option<Duration>,
+    /// Silence threshold after which an upgraded direct P2P session with a known `"relay://"`
+    /// fallback transparently falls back to the relay path (default `Some(4s)`).
+    pub direct_fallback_timeout: Option<Duration>,
 }
 
 impl HermesPortConfig {
@@ -505,6 +512,8 @@ impl HermesPortConfig {
             fragment_pacing: Some(FragmentPacingConfig::default()),
             key_rotation: None,
             abr_config: QueueAwareAbrConfig::default(),
+            direct_upgrade_interval: Some(Duration::from_secs(2)),
+            direct_fallback_timeout: Some(Duration::from_secs(4)),
         }
     }
 
@@ -640,6 +649,18 @@ impl HermesPortConfig {
         self.abr_config = config;
         self
     }
+
+    /// Configures automatic NAT hole-punching / relay-to-direct P2P upgrade attempts (`None` disables).
+    pub fn with_direct_upgrade_interval(mut self, interval: Option<Duration>) -> Self {
+        self.direct_upgrade_interval = interval;
+        self
+    }
+
+    /// Configures silence threshold before an upgraded direct session falls back to its relay path.
+    pub fn with_direct_fallback_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.direct_fallback_timeout = timeout;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -666,11 +687,12 @@ pub(super) struct HermesPortStats {
     pub(super) packets_skipped_routing: AtomicU64,
     pub(super) key_rotations_completed: AtomicU64,
     pub(super) peer_migrations: AtomicU64,
+    pub(super) direct_upgrades_completed: AtomicU64,
     pub(super) queue_backlog: AtomicUsize,
 }
 
 /// Immutable snapshot of [`HermesPort`] runtime and security telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HermesPortStatsSnapshot {
     /// Total semantic messages encrypted and transmitted across all peers.
@@ -715,6 +737,8 @@ pub struct HermesPortStatsSnapshot {
     pub key_rotations_completed: u64,
     /// Total seamless authenticated peer address migrations (Wi-Fi/5G roaming or NAT rebinding).
     pub peer_migrations: u64,
+    /// Total automatic relay-to-direct P2P upgrades completed via encrypted NAT hole-punching.
+    pub direct_upgrades_completed: u64,
 }
 
 impl HermesPortStats {
@@ -741,6 +765,7 @@ impl HermesPortStats {
             packets_skipped_routing: self.packets_skipped_routing.load(Ordering::Relaxed),
             key_rotations_completed: self.key_rotations_completed.load(Ordering::Relaxed),
             peer_migrations: self.peer_migrations.load(Ordering::Relaxed),
+            direct_upgrades_completed: self.direct_upgrades_completed.load(Ordering::Relaxed),
         }
     }
 }
@@ -981,6 +1006,16 @@ impl HermesSender {
     /// Returns a snapshot of runtime packet and security interception counters.
     pub fn stats(&self) -> HermesPortStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Renders live port counters, queue backlog, and per-peer telemetry in zero-dependency
+    /// Prometheus / OpenMetrics 1.0 text exposition format.
+    pub fn render_openmetrics(&self) -> String {
+        let stats = self.stats();
+        let backlog = self.queue_backlog();
+        let peers = self.peers();
+        let advices = self.link_advice();
+        crate::observability::render_port_openmetrics(&stats, backlog, &peers, &advices)
     }
 
     /// Returns real-time per-peer network telemetry snapshots (EWMA RTT, jitter, loss rate, backlog).
@@ -1447,6 +1482,12 @@ impl HermesPort {
     /// Returns a lock-free snapshot of the current pre-encryption outbound scheduler backlog.
     pub fn queue_backlog(&self) -> usize {
         self.sender.queue_backlog()
+    }
+
+    /// Renders live port counters, queue backlog, and per-peer telemetry in zero-dependency
+    /// Prometheus / OpenMetrics 1.0 text exposition format.
+    pub fn render_openmetrics(&self) -> String {
+        self.sender.render_openmetrics()
     }
 
     /// Returns currently established authenticated peers.

@@ -7,9 +7,12 @@
 //! - [`udp::UdpTransport`]: High-performance Tokio async UDP driver reusing a single 64 KiB
 //!   receive buffer, with optional OS `SO_RCVBUF` / `SO_SNDBUF` sizing via
 //!   [`udp::UdpTransport::bind_with_buffers`].
+//! - [`multipath::MultiPathTransport`]: Composable multi-link driver supporting automatic
+//!   failover (`ActiveStandby` / `RoundRobin`) and selective `FLAG_CRITICAL_CONTROL` duplication
+//!   across parallel physical or overlay links.
 //! - [`relay::RelayServer`] & [`relay::RelayTransport`]: Zero-knowledge Ed25519-authenticated
-//!   NAT-traversing UDP relay forwarding opaque AEAD frames strictly by `NodeId` with direct P2P
-//!   bypass support.
+//!   NAT-traversing UDP relay forwarding opaque AEAD frames strictly by `NodeId` with reflexive
+//!   public address echo and direct P2P bypass support.
 //! - [`shm::ShmTransport`] *(Unix targets)*: Multi-process lock-free `MAP_SHARED` memory-mapped
 //!   ring buffer supporting multi-megabyte single datagrams with zero kernel socket copies.
 //! - [`unix::UnixDatagramTransport`] *(Unix targets)*: Low-latency co-located host IPC driver
@@ -26,6 +29,9 @@
 pub mod channel_sim;
 pub mod error;
 pub mod inproc;
+pub mod multipath;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod relay;
 #[cfg(unix)]
 pub mod shm;
@@ -40,10 +46,15 @@ pub use channel_sim::{
 };
 pub use error::{TransportError, TransportResult};
 pub use inproc::{InProcessTransport, LocalBus, DEFAULT_INPROC_CHANNEL_CAPACITY};
+pub use multipath::{
+    MultiPathConfig, MultiPathPolicy, MultiPathStats, MultiPathTransport, PathSpec, PathStats,
+};
+#[cfg(feature = "quic")]
+pub use quic::{QuicTransport, QuicTransportConfig, DEFAULT_QUIC_MAX_DATAGRAM_LEN};
 pub use relay::{
     format_relay_addr, parse_relay_addr, RelayServer, RelayServerConfig, RelayServerStats,
     RelayTransport, RelayTransportConfig, MAX_RELAY_PAYLOAD_LEN, RELAY_ENVELOPE_HEADER_LEN,
-    RELAY_MAGIC, RELAY_VERSION,
+    RELAY_MAGIC, RELAY_REGISTER_ACK_V2_LEN, RELAY_VERSION,
 };
 #[cfg(unix)]
 pub use shm::{

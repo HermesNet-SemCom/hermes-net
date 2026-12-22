@@ -10,11 +10,18 @@ keywords.workspace = true
 categories.workspace = true
 description = "Transport hardware abstraction, async UDP/Unix/SHM IPC drivers, zero-knowledge NAT relay, and burst-loss channel simulator for Hermes-Net."
 
+[features]
+default = []
+quic = ["dep:quinn", "dep:rustls", "dep:rcgen"]
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rand.workspace = true
+rcgen = { version = "0.13", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

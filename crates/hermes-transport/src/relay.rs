@@ -16,7 +16,7 @@
 //!   relayed paths onto direct P2P links.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,8 +49,11 @@ pub const RELAY_KIND_DELIVER: u8 = 0x04;
 
 /// Exact byte length of a signed `Register` frame (`4B hdr + 32B node_id + 8B ts + 4B nonce + 64B sig`).
 pub const RELAY_REGISTER_LEN: usize = 112;
-/// Exact byte length of a `RegisterAck` frame (`4B hdr + 32B node_id + 2B port + 2B reserved`).
+/// Legacy `v0.7.0` byte length of a `RegisterAck` frame (`4B hdr + 32B node_id + 2B port + 2B reserved`).
 pub const RELAY_REGISTER_ACK_LEN: usize = 40;
+/// Extended `v0.8.0` byte length of a reflexive `RegisterAck` frame echoing the full observed
+/// public IPv4/IPv6 + port (`40B legacy prefix + 16B IP address`).
+pub const RELAY_REGISTER_ACK_V2_LEN: usize = 56;
 /// Header length in bytes of `Forward` and `Deliver` frames (`4B hdr + 32B node_id`).
 pub const RELAY_ENVELOPE_HEADER_LEN: usize = 36;
 /// Maximum inner Hermes-Net payload size that fits inside a relayed UDP datagram.
@@ -143,14 +146,45 @@ fn verify_register(buf: &[u8], now: u64, max_clock_drift_ms: u64) -> Option<([u8
     Some((node_id, ts, nonce))
 }
 
-fn encode_register_ack(node_id: &[u8; 32], observed_port: u16) -> [u8; RELAY_REGISTER_ACK_LEN] {
-    let mut out = [0u8; RELAY_REGISTER_ACK_LEN];
+fn encode_register_ack(
+    node_id: &[u8; 32],
+    observed_addr: SocketAddr,
+) -> [u8; RELAY_REGISTER_ACK_V2_LEN] {
+    let mut out = [0u8; RELAY_REGISTER_ACK_V2_LEN];
     out[0..2].copy_from_slice(&RELAY_MAGIC.to_be_bytes());
     out[2] = RELAY_VERSION;
     out[3] = RELAY_KIND_REGISTER_ACK;
     out[4..36].copy_from_slice(node_id);
-    out[36..38].copy_from_slice(&observed_port.to_be_bytes());
+    out[36..38].copy_from_slice(&observed_addr.port().to_be_bytes());
+    match observed_addr.ip() {
+        IpAddr::V4(v4) => {
+            out[38] = 4;
+            out[40..44].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out[38] = 6;
+            out[40..56].copy_from_slice(&v6.octets());
+        }
+    }
     out
+}
+
+fn decode_register_ack_addr(buf: &[u8]) -> Option<SocketAddr> {
+    if buf.len() != RELAY_REGISTER_ACK_V2_LEN {
+        return None;
+    }
+    let port = u16::from_be_bytes([buf[36], buf[37]]);
+    match buf[38] {
+        4 => {
+            let octets: [u8; 4] = buf[40..44].try_into().ok()?;
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port))
+        }
+        6 => {
+            let octets: [u8; 16] = buf[40..56].try_into().ok()?;
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+        }
+        _ => None,
+    }
 }
 
 fn write_envelope_into(buf: &mut Vec<u8>, kind: u8, node_id: &[u8; 32], payload: &[u8]) {
@@ -287,6 +321,34 @@ impl RelayServer {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+
+    /// Renders relay counters in Prometheus / OpenMetrics 1.0 text exposition format with zero
+    /// external dependencies.
+    pub fn render_openmetrics(&self) -> String {
+        let s = self.stats();
+        format!(
+            "# HELP hermes_relay_registrations_accepted_total Valid Ed25519-signed registrations accepted.\n\
+             # TYPE hermes_relay_registrations_accepted_total counter\n\
+             hermes_relay_registrations_accepted_total {}\n\
+             # HELP hermes_relay_registrations_rejected_total Invalid, forged, or replayed registrations rejected.\n\
+             # TYPE hermes_relay_registrations_rejected_total counter\n\
+             hermes_relay_registrations_rejected_total {}\n\
+             # HELP hermes_relay_frames_forwarded_total Opaque AEAD ciphertext frames forwarded.\n\
+             # TYPE hermes_relay_frames_forwarded_total counter\n\
+             hermes_relay_frames_forwarded_total {}\n\
+             # HELP hermes_relay_frames_dropped_unroutable_total Frames dropped due to unknown sender/destination.\n\
+             # TYPE hermes_relay_frames_dropped_unroutable_total counter\n\
+             hermes_relay_frames_dropped_unroutable_total {}\n\
+             # HELP hermes_relay_active_peers Currently registered active peers.\n\
+             # TYPE hermes_relay_active_peers gauge\n\
+             hermes_relay_active_peers {}\n",
+            s.registrations_accepted,
+            s.registrations_rejected,
+            s.frames_forwarded,
+            s.frames_dropped_unroutable,
+            s.active_peers,
+        )
+    }
 }
 
 async fn run_relay_server(
@@ -383,7 +445,7 @@ async fn run_relay_server(
                                 sync_view(&by_node, &counters, &peer_view);
                             }
 
-                            let ack = encode_register_ack(&node_id, src_addr.port());
+                            let ack = encode_register_ack(&node_id, src_addr);
                             let _ = socket.send_to(&ack, src_addr).await;
                             trace!(%src_addr, "RelayServer accepted signed node registration");
                         } else {
@@ -479,6 +541,7 @@ pub struct RelayTransport {
     relay_socket_addr: SocketAddr,
     local_relay_addr: String,
     udp_local_addr: String,
+    observed_public_addr: Arc<RwLock<Option<SocketAddr>>>,
     node_id: [u8; 32],
     send_buf: Arc<tokio::sync::Mutex<Vec<u8>>>,
     recv_buf: Arc<tokio::sync::Mutex<Vec<u8>>>,
@@ -564,6 +627,7 @@ impl RelayTransport {
             relay_socket_addr,
             local_relay_addr,
             udp_local_addr,
+            observed_public_addr: Arc::new(RwLock::new(None)),
             node_id,
             send_buf: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(2048))),
             recv_buf: Arc::new(tokio::sync::Mutex::new(vec![0u8; MAX_UDP_DATAGRAM_LEN])),
@@ -576,6 +640,12 @@ impl RelayTransport {
     /// Returns the local bound UDP `"IP:port"` address (used for direct P2P bypass / hole-punching).
     pub fn udp_local_addr(&self) -> &str {
         &self.udp_local_addr
+    }
+
+    /// Returns the reflexive public `SocketAddr` most recently echoed by [`RelayServer`] in a
+    /// `v0.8.0` `RegisterAck`, or `None` if registration has not yet been acknowledged.
+    pub fn observed_public_addr(&self) -> Option<SocketAddr> {
+        self.observed_public_addr.read().ok().and_then(|g| *g)
     }
 
     /// Returns the configured relay server UDP address string.
@@ -674,8 +744,15 @@ impl Transport for RelayTransport {
                 && buf[2] == RELAY_VERSION
             {
                 match buf[3] {
-                    RELAY_KIND_REGISTER_ACK if n == RELAY_REGISTER_ACK_LEN => {
+                    RELAY_KIND_REGISTER_ACK
+                        if n == RELAY_REGISTER_ACK_LEN || n == RELAY_REGISTER_ACK_V2_LEN =>
+                    {
                         if buf[4..36] == self.node_id {
+                            if let Some(observed) = decode_register_ack_addr(&buf[..n]) {
+                                if let Ok(mut guard) = self.observed_public_addr.write() {
+                                    *guard = Some(observed);
+                                }
+                            }
                             self.registered_tx.send_replace(true);
                         }
                         continue;
@@ -696,6 +773,22 @@ impl Transport for RelayTransport {
 
     fn local_addr(&self) -> TransportResult<String> {
         Ok(self.local_relay_addr.clone())
+    }
+
+    fn direct_candidates(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(pub_addr) = self.observed_public_addr() {
+            out.push(pub_addr.to_string());
+        }
+        if let Ok(local_sa) = self.udp_local_addr.parse::<SocketAddr>() {
+            if !local_sa.ip().is_unspecified() {
+                let s = local_sa.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        out
     }
 }
 

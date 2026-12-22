@@ -19,4 +19,13 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Returns the local bound address string of this transport endpoint.
     fn local_addr(&self) -> TransportResult<String>;
+
+    /// Returns optional direct-routable candidate addresses (e.g. relay-observed reflexive public
+    /// `IP:port` and local UDP `IP:port`) advertised via encrypted control frames for automatic
+    /// UDP NAT hole-punching and relay-to-direct P2P upgrades.
+    ///
+    /// Transports that do not support direct P2P upgrades inherit the default empty list.
+    fn direct_candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

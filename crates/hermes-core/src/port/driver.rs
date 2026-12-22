@@ -101,6 +101,12 @@ struct PeerSession {
     handshake_task_id: u32,
     /// Remaining fast-convergence `SubscriptionSync` retries to survive initial UDP burst loss.
     pending_sub_sync_retries: u8,
+    /// Optional `"relay://<64-hex>"` fallback address retained after upgrading to direct P2P.
+    relay_fallback_addr: Option<String>,
+    /// Direct-routable `"IP:port"` candidates advertised by this peer via `EndpointOffer`.
+    direct_candidates: Vec<String>,
+    /// Timestamp when we last sent an `EndpointOffer` to this peer (prevents offer ping-pong).
+    last_offer_sent_at: Option<Instant>,
     cached_reply_handshake: Bytes,
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
@@ -149,12 +155,26 @@ impl PeerSession {
         now: u64,
         encoded_body: Bytes,
     ) -> Option<WireFrame> {
+        let dest = self.peer_addr.clone();
+        self.seal_control_plane_to_addr(dest, my_node_id, task_id, now, encoded_body)
+    }
+
+    /// Encrypts an encoded [`ControlFrame`] body targeted at an explicit transport address
+    /// (used to fire direct UDP hole-punching probes while `self.peer_addr` is still relayed).
+    fn seal_control_plane_to_addr(
+        &mut self,
+        dest_addr: String,
+        my_node_id: [u8; 32],
+        task_id: u32,
+        now: u64,
+        encoded_body: Bytes,
+    ) -> Option<WireFrame> {
         let seq = self.next_send_seq()?;
         let hdr = PacketHeader::new(FLAG_CONTROL_PLANE, task_id, seq, now, my_node_id);
         let plain = GuardedPacket::new(hdr.to_bytes().to_vec(), encoded_body);
         let packet = plain.encrypt(&self.send_cipher, seq).ok()?;
         Some(WireFrame::EncryptedData {
-            peer_addr: self.peer_addr.clone(),
+            peer_addr: dest_addr,
             packet,
             count_message: false,
             is_control: true,
@@ -560,6 +580,28 @@ impl<T: Transport> PortDriver<T> {
         );
         key_rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Automatic UDP NAT hole-punching / relay-to-direct P2P upgrade & fallback timer.
+        // Drive the tick at the faster of `direct_upgrade_interval` and `direct_fallback_timeout / 2`
+        // so short fallback timeouts are never delayed behind a slow upgrade interval.
+        let direct_upgrade_enabled = self.config.direct_upgrade_interval.is_some()
+            || self.config.direct_fallback_timeout.is_some();
+        let direct_tick_dur = match (
+            self.config.direct_upgrade_interval,
+            self.config.direct_fallback_timeout,
+        ) {
+            (Some(u), Some(fb)) => u.min(fb / 2),
+            (Some(u), None) => u,
+            (None, Some(fb)) => fb / 2,
+            (None, None) => Duration::from_secs(60),
+        }
+        .max(Duration::from_millis(25));
+        let mut direct_upgrade_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + direct_tick_dur,
+            direct_tick_dur,
+        );
+        direct_upgrade_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_upgrade_sweep = Instant::now();
+
         loop {
             let has_pending_dials = !self.pending_dials.is_empty();
             let has_inflight_fragments =
@@ -627,6 +669,17 @@ impl<T: Transport> PortDriver<T> {
                 _ = key_rotation_tick.tick(), if key_rotation_enabled && has_active_peers => {
                     self.maybe_trigger_key_rotations();
                 }
+
+                _ = direct_upgrade_tick.tick(), if direct_upgrade_enabled && has_active_peers => {
+                    let run_upgrade_offers = self
+                        .config
+                        .direct_upgrade_interval
+                        .is_some_and(|interval| last_upgrade_sweep.elapsed() >= interval);
+                    if run_upgrade_offers {
+                        last_upgrade_sweep = Instant::now();
+                    }
+                    self.tick_direct_upgrades_and_fallbacks(run_upgrade_offers);
+                }
             }
         }
     }
@@ -640,6 +693,11 @@ impl<T: Transport> PortDriver<T> {
     ) {
         self.pending_dials.remove(&old_addr);
         self.stats.peer_migrations.fetch_add(1, Ordering::Relaxed);
+        if old_addr.starts_with("relay://") && !new_addr.starts_with("relay://") {
+            self.stats
+                .direct_upgrades_completed
+                .fetch_add(1, Ordering::Relaxed);
+        }
         debug!(
             old = %old_addr,
             new = %new_addr,
@@ -650,6 +708,116 @@ impl<T: Transport> PortDriver<T> {
             old_addr,
             new_addr: new_addr.to_string(),
         });
+    }
+
+    fn send_endpoint_offer_to(&mut self, peer_node_id: [u8; 32]) {
+        if self.config.direct_upgrade_interval.is_none() {
+            return;
+        }
+        let candidates = self.transport.direct_candidates();
+        if candidates.is_empty() {
+            return;
+        }
+        let Ok(encoded) = (ControlFrame::EndpointOffer { candidates }).encode() else {
+            return;
+        };
+        let now = now_ms();
+        if let Some(peer) = self.peers.get_mut(&peer_node_id) {
+            peer.last_offer_sent_at = Some(Instant::now());
+            if let Some(wire) =
+                peer.seal_control_plane_body(self.my_node_id, self.config.task_id, now, encoded)
+            {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn send_direct_probes_to(&mut self, peer_node_id: [u8; 32]) {
+        let now = now_ms();
+        let Ok(encoded) = (ControlFrame::DirectProbe {
+            probe_nonce: now,
+            is_ack: false,
+        })
+        .encode() else {
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(&peer_node_id) else {
+            return;
+        };
+        let targets = peer.direct_candidates.clone();
+        for cand in targets {
+            if cand.starts_with("relay://") {
+                continue;
+            }
+            if let Some(wire) = peer.seal_control_plane_to_addr(
+                cand,
+                self.my_node_id,
+                self.config.task_id,
+                now,
+                encoded.clone(),
+            ) {
+                let _ = self.ctrl_wire_tx.try_send(wire);
+            }
+        }
+    }
+
+    fn tick_direct_upgrades_and_fallbacks(&mut self, run_upgrade_offers: bool) {
+        let now = now_ms();
+        let relay_upgrade_targets: Vec<[u8; 32]> = if run_upgrade_offers {
+            self.peers
+                .values()
+                .filter(|p| p.peer_addr.starts_with("relay://"))
+                .map(|p| p.peer_node_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for node_id in relay_upgrade_targets {
+            self.send_endpoint_offer_to(node_id);
+            self.send_direct_probes_to(node_id);
+        }
+
+        // Fall back to `"relay://"` if an upgraded direct path has gone silent.
+        let Some(fb_timeout) = self.config.direct_fallback_timeout else {
+            return;
+        };
+        let fb_ms = fb_timeout.as_millis() as u64;
+        let mut fallbacks: Vec<([u8; 32], String, String)> = Vec::new();
+        for peer in self.peers.values_mut() {
+            if peer.peer_addr.starts_with("relay://") {
+                continue;
+            }
+            let Some(relay_addr) = peer.relay_fallback_addr.clone() else {
+                continue;
+            };
+            let last_seen = peer.last_seen_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last_seen) >= fb_ms {
+                let old_addr = std::mem::replace(&mut peer.peer_addr, relay_addr.clone());
+                fallbacks.push((peer.peer_node_id, old_addr, relay_addr));
+            }
+        }
+        if !fallbacks.is_empty() {
+            self.sync_peer_view();
+            let hb_encoded = ControlFrame::PeerHeartbeat { sent_at_ms: now }
+                .encode()
+                .ok();
+            for (node_id, old_addr, relay_addr) in fallbacks {
+                self.record_address_migration(node_id, old_addr, &relay_addr);
+                if let (Some(encoded), Some(peer)) =
+                    (hb_encoded.as_ref(), self.peers.get_mut(&node_id))
+                {
+                    if let Some(wire) = peer.seal_control_plane_body(
+                        self.my_node_id,
+                        self.config.task_id,
+                        now,
+                        encoded.clone(),
+                    ) {
+                        let _ = self.ctrl_wire_tx.try_send(wire);
+                    }
+                }
+            }
+        }
     }
 
     fn emit_event(&self, event: PeerEvent) {
@@ -983,12 +1151,16 @@ impl<T: Transport> PortDriver<T> {
                 active.last_seen_ms.store(now, Ordering::Relaxed);
                 let profile_changed = active.semantic_profile != signed_msg.semantic_profile
                     || active.alignment != alignment;
-                let addr_migrated = if !src_addr.is_empty() && active.peer_addr != src_addr {
-                    let old_addr = std::mem::replace(&mut active.peer_addr, src_addr.to_string());
-                    Some(old_addr)
-                } else {
-                    None
-                };
+                let is_relay_downgrade =
+                    !active.peer_addr.starts_with("relay://") && src_addr.starts_with("relay://");
+                let addr_migrated =
+                    if !src_addr.is_empty() && active.peer_addr != src_addr && !is_relay_downgrade {
+                        let old_addr =
+                            std::mem::replace(&mut active.peer_addr, src_addr.to_string());
+                        Some(old_addr)
+                    } else {
+                        None
+                    };
                 let changed = addr_migrated.is_some() || profile_changed;
                 if changed {
                     active.semantic_profile = signed_msg.semantic_profile;
@@ -1081,6 +1253,8 @@ impl<T: Transport> PortDriver<T> {
         let prev_state = self.peers.get(&header.source_node).map(|p| {
             (
                 p.peer_addr.clone(),
+                p.relay_fallback_addr.clone(),
+                p.direct_candidates.clone(),
                 p.subscribed_tasks.clone(),
                 p.handshake_task_id,
                 p.semantic_profile,
@@ -1088,16 +1262,29 @@ impl<T: Transport> PortDriver<T> {
             )
         });
         let was_rehandshake = prev_state.is_some();
-        let (prev_addr_migrated, prev_subscribed, prev_handshake_task_id, prev_profile_changed) =
-            match prev_state {
-                Some((prev_addr, subs, htid, prev_prof, prev_align)) => (
-                    (!src_addr.is_empty() && prev_addr != src_addr).then_some(prev_addr),
-                    subs,
-                    Some(htid),
-                    prev_prof != signed_msg.semantic_profile || prev_align != alignment,
-                ),
-                None => (None, None, None, false),
-            };
+        let (
+            prev_addr_migrated,
+            prev_relay_fallback,
+            prev_direct_candidates,
+            prev_subscribed,
+            prev_handshake_task_id,
+            prev_profile_changed,
+        ) = match prev_state {
+            Some((prev_addr, prev_fb, prev_cands, subs, htid, prev_prof, prev_align)) => (
+                (!src_addr.is_empty() && prev_addr != src_addr).then_some(prev_addr),
+                prev_fb,
+                prev_cands,
+                subs,
+                Some(htid),
+                prev_prof != signed_msg.semantic_profile || prev_align != alignment,
+            ),
+            None => (None, None, Vec::new(), None, None, false),
+        };
+        let relay_fallback_addr = if src_addr.starts_with("relay://") {
+            Some(src_addr.to_string())
+        } else {
+            prev_relay_fallback
+        };
         let handshake_task_id = if self.subscribed_tasks.contains(&header.task_id) {
             header.task_id
         } else {
@@ -1119,6 +1306,9 @@ impl<T: Transport> PortDriver<T> {
             subscribed_tasks: prev_subscribed,
             handshake_task_id,
             pending_sub_sync_retries: SUBSCRIPTION_SYNC_BURST_RETRIES,
+            relay_fallback_addr,
+            direct_candidates: prev_direct_candidates,
+            last_offer_sent_at: None,
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
@@ -1167,6 +1357,9 @@ impl<T: Transport> PortDriver<T> {
             });
         }
         self.send_subscription_sync_to(header.source_node);
+        if src_addr.starts_with("relay://") {
+            self.send_endpoint_offer_to(header.source_node);
+        }
         debug!(
             src_addr,
             is_initiator,
@@ -1222,11 +1415,16 @@ impl<T: Transport> PortDriver<T> {
         peer.last_seen_ms.store(now, Ordering::Relaxed);
         peer.telemetry
             .record_inbound_seq(verified_header.sequence_id);
-        let migrated_from = if !src_addr.is_empty() && peer.peer_addr != src_addr {
-            Some(std::mem::replace(&mut peer.peer_addr, src_addr.to_string()))
-        } else {
-            None
-        };
+        // Never let a late in-flight relayed packet downgrade an already-upgraded direct P2P path;
+        // direct-to-relay fallback is governed strictly by `direct_fallback_timeout`.
+        let is_relay_downgrade =
+            !peer.peer_addr.starts_with("relay://") && src_addr.starts_with("relay://");
+        let migrated_from =
+            if !src_addr.is_empty() && peer.peer_addr != src_addr && !is_relay_downgrade {
+                Some(std::mem::replace(&mut peer.peer_addr, src_addr.to_string()))
+            } else {
+                None
+            };
 
         if let Some(old_addr) = migrated_from {
             self.sync_peer_view();
@@ -1315,6 +1513,65 @@ impl<T: Transport> PortDriver<T> {
                 };
                 if self.control_tx.try_send(msg).is_err() {
                     warn!("HermesPort control channel full or closed; dropping opaque control message");
+                }
+            }
+            ControlFrame::EndpointOffer { candidates } => {
+                if self.config.direct_upgrade_interval.is_none() {
+                    return;
+                }
+                // Sanitize & deduplicate peer candidates: reject empty, relayed, or unspecified/port-0
+                // endpoints to avoid wasted probes or amplification.
+                let mut clean_candidates: Vec<String> = Vec::with_capacity(candidates.len());
+                for cand in candidates {
+                    if cand.is_empty() || cand.starts_with("relay://") {
+                        continue;
+                    }
+                    if let Ok(sa) = cand.parse::<std::net::SocketAddr>() {
+                        if sa.ip().is_unspecified() || sa.port() == 0 {
+                            continue;
+                        }
+                    }
+                    if !clean_candidates.contains(&cand) {
+                        clean_candidates.push(cand);
+                    }
+                }
+                let node_id = verified_header.source_node;
+                let should_reply_offer = if let Some(peer) = self.peers.get_mut(&node_id) {
+                    peer.direct_candidates = clean_candidates;
+                    peer.last_offer_sent_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                } else {
+                    false
+                };
+                if should_reply_offer {
+                    self.send_endpoint_offer_to(node_id);
+                }
+                self.send_direct_probes_to(node_id);
+            }
+            ControlFrame::DirectProbe {
+                probe_nonce,
+                is_ack,
+            } => {
+                if !is_ack && !src_addr.starts_with("relay://") {
+                    if let Ok(encoded) = (ControlFrame::DirectProbe {
+                        probe_nonce,
+                        is_ack: true,
+                    })
+                    .encode()
+                    {
+                        let now = now_ms();
+                        if let Some(peer) = self.peers.get_mut(&verified_header.source_node) {
+                            if let Some(wire) = peer.seal_control_plane_to_addr(
+                                src_addr.to_string(),
+                                self.my_node_id,
+                                self.config.task_id,
+                                now,
+                                encoded,
+                            ) {
+                                let _ = self.ctrl_wire_tx.try_send(wire);
+                            }
+                        }
+                    }
                 }
             }
         }
