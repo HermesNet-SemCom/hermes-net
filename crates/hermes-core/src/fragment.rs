@@ -17,15 +17,29 @@ use crate::error::{HermesError, HermesResult};
 use crate::fec::{rs_recover_data, FecParityHeader};
 use crate::packet::{
     PacketHeader, SemanticPacket, SemanticPayload, FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY,
-    FLAG_FRAGMENTED,
+    FLAG_FRAGMENTED, MAX_DECOMPRESSED_PAYLOAD_LEN,
 };
 
 /// Size of the per-fragment metadata prefix placed inside the AEAD-encrypted body (`16` bytes).
 pub const FRAGMENT_HEADER_LEN: usize = 16;
 /// Maximum allowed number of fragments per semantic message (prevents memory exhaustion).
 pub const MAX_FRAGMENTS_PER_MESSAGE: u16 = 4096;
+/// Maximum allowed total serialized payload size for a fragmented message (`16 MiB`, matching
+/// [`MAX_DECOMPRESSED_PAYLOAD_LEN`]) to prevent single-packet memory-amplification DoS.
+pub const MAX_FRAGMENTED_PAYLOAD_LEN: usize = MAX_DECOMPRESSED_PAYLOAD_LEN;
+/// Default aggregate per-peer byte budget across all in-flight incomplete fragmented messages (`32 MiB`).
+pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum single-datagram payload bytes before fragmentation kicks in (WAN MTU-safe).
 pub const DEFAULT_MAX_FRAGMENT_PAYLOAD: usize = 1200;
+
+#[inline]
+fn sanitize_ratio(ratio: f32, fallback: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
 
 /// Policy governing how fragmented semantic messages are delivered under packet loss.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +58,23 @@ pub enum DeliveryPolicy {
         /// Minimum ratio (`0.0..=1.0`) of leading contiguous fragments required for partial delivery.
         min_prefix_ratio: f32,
         /// Deadline after receiving the first fragment before flushing partial delivery.
+        assembly_timeout: Duration,
+    },
+    /// ProSemComVLM-inspired progressive prefix delivery (*arXiv:2604.26508*): emits intermediate
+    /// intact-prefix `LatentTensor` snapshots (`is_partial = true`) immediately as fragments arrive
+    /// without waiting for `assembly_timeout` and without removing the in-flight reassembly entry.
+    ///
+    /// First emits once the contiguous leading prefix reaches `min_prefix_ratio`, then emits each
+    /// time the intact prefix grows by at least `step_ratio`, and finally emits the complete packet
+    /// (`is_partial = false`) once all fragments arrive (or a final deduplicated snapshot on
+    /// `assembly_timeout` if further leading fragments arrived since the last emission).
+    /// Critical control frames (`FLAG_CRITICAL_CONTROL`) always enforce complete delivery.
+    ProgressivePrefix {
+        /// Minimum contiguous leading prefix ratio (`0.0..=1.0`) required for the first snapshot.
+        min_prefix_ratio: f32,
+        /// Minimum incremental prefix growth ratio (`0.0..=1.0`) between successive partial snapshots.
+        step_ratio: f32,
+        /// Maximum time to keep the in-flight message before evicting (and flushing any unemitted prefix).
         assembly_timeout: Duration,
     },
 }
@@ -108,6 +139,11 @@ impl FragmentHeader {
                 "frag_idx={frag_idx} out of bounds for frag_total={frag_total}"
             )));
         }
+        if total_payload_len == 0 || (total_payload_len as usize) > MAX_FRAGMENTED_PAYLOAD_LEN {
+            return Err(HermesError::MalformedPacket(format!(
+                "invalid total_payload_len={total_payload_len} (must be 1..={MAX_FRAGMENTED_PAYLOAD_LEN})"
+            )));
+        }
 
         let chunk = body.slice(FRAGMENT_HEADER_LEN..);
         let end_offset = (frag_offset as usize)
@@ -143,6 +179,12 @@ pub fn split_payload_into_fragments(
     let total_len = u32::try_from(payload.len()).map_err(|_| {
         HermesError::MalformedPacket("payload exceeds u32::MAX bytes for fragmentation".to_string())
     })?;
+    if payload.is_empty() || payload.len() > MAX_FRAGMENTED_PAYLOAD_LEN {
+        return Err(HermesError::MalformedPacket(format!(
+            "payload length {} out of fragmentation bounds (1..={MAX_FRAGMENTED_PAYLOAD_LEN})",
+            payload.len()
+        )));
+    }
 
     let frag_count = payload.len().div_ceil(chunk_size).max(1);
     let frag_total = u16::try_from(frag_count).map_err(|_| {
@@ -214,6 +256,9 @@ struct InFlightMessage {
     created_at: Instant,
     fec: Option<FecGroupState>,
     fec_recovered_fragments: u16,
+    /// Leading contiguous fragment count of the most recent [`DeliveryPolicy::ProgressivePrefix`]
+    /// snapshot emitted for this message (`0` if none emitted yet).
+    last_progressive_emitted_prefix: u16,
 }
 
 impl InFlightMessage {
@@ -268,9 +313,14 @@ impl InFlightMessage {
         let total_len = self.buffer.len();
         let mut data_shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k);
         for d in 0..k {
+            let start = d.saturating_mul(chunk_size);
+            if start >= total_len {
+                return Err(HermesError::MalformedPacket(
+                    "FEC shard offset exceeds reassembly buffer length".to_string(),
+                ));
+            }
             if self.is_present(d) {
-                let start = d * chunk_size;
-                let end = (start + chunk_size).min(total_len);
+                let end = start.saturating_add(chunk_size).min(total_len);
                 let mut padded = vec![0u8; chunk_size];
                 let slice = &self.buffer[start..end];
                 padded[..slice.len()].copy_from_slice(slice);
@@ -309,19 +359,35 @@ impl InFlightMessage {
 }
 
 /// Per-peer bounded fragment reassembly table supporting complete, ISFR prefix-partial,
-/// and Prefix UEP-FEC erasure-recovered delivery.
+/// progressive prefix refinement, and Prefix UEP-FEC erasure-recovered delivery.
 pub struct ReassemblyBuffer {
     policy: DeliveryPolicy,
     max_inflight: usize,
+    max_inflight_bytes: usize,
+    inflight_bytes: usize,
+    newly_recovered_fec_fragments: u64,
     inflight: HashMap<u32, InFlightMessage>,
 }
 
 impl ReassemblyBuffer {
-    /// Creates a new bounded reassembly table with the given [`DeliveryPolicy`].
+    /// Creates a new bounded reassembly table with the given [`DeliveryPolicy`] and default
+    /// `32 MiB` aggregate memory budget ([`DEFAULT_MAX_INFLIGHT_BYTES`]).
     pub fn new(policy: DeliveryPolicy, max_inflight: usize) -> Self {
+        Self::with_byte_budget(policy, max_inflight, DEFAULT_MAX_INFLIGHT_BYTES)
+    }
+
+    /// Creates a new bounded reassembly table with explicit entry-count and aggregate byte limits.
+    pub fn with_byte_budget(
+        policy: DeliveryPolicy,
+        max_inflight: usize,
+        max_inflight_bytes: usize,
+    ) -> Self {
         Self {
             policy,
             max_inflight: max_inflight.max(8),
+            max_inflight_bytes: max_inflight_bytes.max(MAX_FRAGMENTED_PAYLOAD_LEN),
+            inflight_bytes: 0,
+            newly_recovered_fec_fragments: 0,
             inflight: HashMap::new(),
         }
     }
@@ -331,14 +397,39 @@ impl ReassemblyBuffer {
         self.inflight.len()
     }
 
-    fn evict_if_full(&mut self, msg_id: u32) {
-        if !self.inflight.contains_key(&msg_id) && self.inflight.len() >= self.max_inflight {
+    /// Returns the total buffer bytes currently allocated across in-flight incomplete messages.
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight_bytes
+    }
+
+    /// Drains and returns the exact number of fragments newly reconstructed by Prefix UEP-FEC
+    /// since the previous call (preventing double-counting under [`DeliveryPolicy::ProgressivePrefix`]).
+    pub(crate) fn take_newly_recovered_fec_fragments(&mut self) -> u64 {
+        std::mem::take(&mut self.newly_recovered_fec_fragments)
+    }
+
+    fn remove_inflight(&mut self, msg_id: u32) -> Option<InFlightMessage> {
+        let removed = self.inflight.remove(&msg_id)?;
+        self.inflight_bytes = self.inflight_bytes.saturating_sub(removed.buffer.len());
+        Some(removed)
+    }
+
+    fn evict_for_new_entry(&mut self, msg_id: u32, incoming_bytes: usize) {
+        if self.inflight.contains_key(&msg_id) {
+            return;
+        }
+        while !self.inflight.is_empty()
+            && (self.inflight.len() >= self.max_inflight
+                || self.inflight_bytes.saturating_add(incoming_bytes) > self.max_inflight_bytes)
+        {
             if let Some((&oldest_id, _)) = self
                 .inflight
                 .iter()
                 .min_by_key(|(_, entry)| entry.created_at)
             {
-                self.inflight.remove(&oldest_id);
+                let _ = self.remove_inflight(oldest_id);
+            } else {
+                break;
             }
         }
     }
@@ -352,7 +443,7 @@ impl ReassemblyBuffer {
             return Ok(None);
         }
 
-        let completed = self.inflight.remove(&msg_id).expect("present");
+        let completed = self.remove_inflight(msg_id).expect("present");
         let total_payload_bytes = completed.buffer.len();
         let payload = SemanticPayload::decode(Bytes::from(completed.buffer))?;
         let mut header = completed.first_header;
@@ -371,6 +462,63 @@ impl ReassemblyBuffer {
         }))
     }
 
+    fn maybe_emit_progressive(&mut self, msg_id: u32) -> Option<ReassembledPacket> {
+        let DeliveryPolicy::ProgressivePrefix {
+            min_prefix_ratio,
+            step_ratio,
+            ..
+        } = self.policy
+        else {
+            return None;
+        };
+        let entry = self.inflight.get_mut(&msg_id)?;
+        if (entry.first_header.flags & FLAG_CRITICAL_CONTROL) != 0 {
+            return None;
+        }
+        let prefix_len = entry.contiguous_prefix_len();
+        if prefix_len == 0 || prefix_len >= entry.frag_total {
+            return None;
+        }
+        if prefix_len <= entry.last_progressive_emitted_prefix {
+            return None;
+        }
+        let ratio = (prefix_len as f32) / (entry.frag_total as f32);
+        let min_r = sanitize_ratio(min_prefix_ratio, 1.0);
+        if ratio < min_r {
+            return None;
+        }
+        if entry.last_progressive_emitted_prefix > 0 {
+            let delta_ratio = ((prefix_len - entry.last_progressive_emitted_prefix) as f32)
+                / (entry.frag_total as f32);
+            let step_r = sanitize_ratio(step_ratio, 0.25);
+            if delta_ratio < step_r {
+                return None;
+            }
+        }
+
+        let payload = match SemanticPayload::decode(Bytes::copy_from_slice(&entry.buffer)) {
+            Ok(p @ SemanticPayload::LatentTensor { .. }) => p,
+            _ => return None,
+        };
+        entry.last_progressive_emitted_prefix = prefix_len;
+        let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
+        let total_payload_bytes = entry.buffer.len();
+        let missing_fragment_indices = entry.missing_indices();
+        let mut header = entry.first_header.clone();
+        header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
+        Some(ReassembledPacket {
+            packet: SemanticPacket { header, payload },
+            received_fragments: entry.received_count,
+            total_fragments: entry.frag_total,
+            contiguous_prefix_fragments: prefix_len,
+            received_prefix_bytes,
+            total_payload_bytes,
+            fec_recovered_fragments: entry.fec_recovered_fragments,
+            missing_fragment_indices,
+            is_partial: true,
+        })
+    }
+
     /// Inserts an authenticated, decrypted data fragment into the reassembly table.
     ///
     /// Returns `Ok(Some(ReassembledPacket))` immediately once all `frag_total` fragments are
@@ -384,7 +532,8 @@ impl ReassemblyBuffer {
         let (fh, chunk) = FragmentHeader::decode_chunk(frag_body)?;
         let total_len = fh.total_payload_len as usize;
 
-        self.evict_if_full(fh.msg_id);
+        self.evict_for_new_entry(fh.msg_id, total_len);
+        let is_new = !self.inflight.contains_key(&fh.msg_id);
 
         let entry = self.inflight.entry(fh.msg_id).or_insert_with(|| InFlightMessage {
             first_header: wire_header.clone(),
@@ -395,7 +544,11 @@ impl ReassemblyBuffer {
             created_at: now,
             fec: None,
             fec_recovered_fragments: 0,
+            last_progressive_emitted_prefix: 0,
         });
+        if is_new {
+            self.inflight_bytes = self.inflight_bytes.saturating_add(total_len);
+        }
 
         // Consistency check against conflicting metadata for the same msg_id
         if entry.frag_total != fh.frag_total || entry.buffer.len() != total_len {
@@ -415,10 +568,14 @@ impl ReassemblyBuffer {
         }
 
         if entry.fec.is_some() {
-            entry.try_fec_recover()?;
+            let recovered = entry.try_fec_recover()?;
+            self.newly_recovered_fec_fragments += recovered as u64;
         }
 
-        self.finalize_if_complete(fh.msg_id)
+        if let Some(complete) = self.finalize_if_complete(fh.msg_id)? {
+            return Ok(Some(complete));
+        }
+        Ok(self.maybe_emit_progressive(fh.msg_id))
     }
 
     /// Inserts an authenticated, decrypted `FLAG_FEC_PARITY` Reed-Solomon shard into the
@@ -433,7 +590,8 @@ impl ReassemblyBuffer {
         let total_len = ph.total_payload_len as usize;
         let chunk_size = shard.len();
 
-        self.evict_if_full(ph.msg_id);
+        self.evict_for_new_entry(ph.msg_id, total_len);
+        let is_new = !self.inflight.contains_key(&ph.msg_id);
 
         let entry = self.inflight.entry(ph.msg_id).or_insert_with(|| InFlightMessage {
             first_header: wire_header.clone(),
@@ -444,7 +602,11 @@ impl ReassemblyBuffer {
             created_at: now,
             fec: None,
             fec_recovered_fragments: 0,
+            last_progressive_emitted_prefix: 0,
         });
+        if is_new {
+            self.inflight_bytes = self.inflight_bytes.saturating_add(total_len);
+        }
 
         if entry.frag_total != ph.frag_total || entry.buffer.len() != total_len {
             return Err(HermesError::MalformedPacket(format!(
@@ -485,8 +647,12 @@ impl ReassemblyBuffer {
             fec.parity_count += 1;
         }
 
-        entry.try_fec_recover()?;
-        self.finalize_if_complete(ph.msg_id)
+        let recovered = entry.try_fec_recover()?;
+        self.newly_recovered_fec_fragments += recovered as u64;
+        if let Some(complete) = self.finalize_if_complete(ph.msg_id)? {
+            return Ok(Some(complete));
+        }
+        Ok(self.maybe_emit_progressive(ph.msg_id))
     }
 
     /// Expires timed-out incomplete messages. Under [`DeliveryPolicy::PrefixPartial`], non-critical
@@ -500,6 +666,9 @@ impl ReassemblyBuffer {
             DeliveryPolicy::CompleteOnly { assembly_timeout }
             | DeliveryPolicy::PrefixPartial {
                 assembly_timeout, ..
+            }
+            | DeliveryPolicy::ProgressivePrefix {
+                assembly_timeout, ..
             } => assembly_timeout,
         };
 
@@ -512,7 +681,7 @@ impl ReassemblyBuffer {
 
         let mut delivered = Vec::new();
         for id in expired_ids {
-            let Some(entry) = self.inflight.remove(&id) else {
+            let Some(entry) = self.remove_inflight(id) else {
                 continue;
             };
             let is_critical = (entry.first_header.flags & FLAG_CRITICAL_CONTROL) != 0;
@@ -520,13 +689,23 @@ impl ReassemblyBuffer {
                 continue;
             }
 
-            if let DeliveryPolicy::PrefixPartial {
-                min_prefix_ratio, ..
-            } = self.policy
-            {
+            let min_prefix_ratio = match self.policy {
+                DeliveryPolicy::PrefixPartial {
+                    min_prefix_ratio, ..
+                }
+                | DeliveryPolicy::ProgressivePrefix {
+                    min_prefix_ratio, ..
+                } => Some(sanitize_ratio(min_prefix_ratio, 1.0)),
+                DeliveryPolicy::CompleteOnly { .. } => None,
+            };
+
+            if let Some(min_prefix_ratio) = min_prefix_ratio {
                 let prefix_len = entry.contiguous_prefix_len();
                 let ratio = (prefix_len as f32) / (entry.frag_total as f32);
-                if prefix_len >= 1 && ratio >= min_prefix_ratio {
+                if prefix_len >= 1
+                    && prefix_len > entry.last_progressive_emitted_prefix
+                    && ratio >= min_prefix_ratio
+                {
                     let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
                     let total_payload_bytes = entry.buffer.len();
                     let missing_fragment_indices = entry.missing_indices();
@@ -739,5 +918,122 @@ mod tests {
             panic!("expected LatentTensor");
         };
         assert_eq!(&raw_bytes[..1024], &raw_tensor[..1024]);
+    }
+
+    #[test]
+    fn progressive_prefix_emits_monotonic_refinements_then_complete() {
+        let raw_tensor: Vec<u8> = (1..=512u32)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
+        let payload = SemanticPayload::LatentTensor {
+            dims: [8, 64, 0, 0],
+            dtype: DTYPE_FP32,
+            raw_bytes: Bytes::from(raw_tensor.clone()),
+        };
+        let encoded = payload.encode().expect("encode");
+        let frags = split_payload_into_fragments(123, &encoded, 300).expect("split");
+        let total = frags.len();
+        assert!(total >= 8);
+
+        let hdr = PacketHeader::new(FLAG_FRAGMENTED, 101, 1, 1_700_000_000_000, [0xEE; 32]);
+        let mut reasm = ReassemblyBuffer::new(
+            DeliveryPolicy::ProgressivePrefix {
+                min_prefix_ratio: 0.25,
+                step_ratio: 0.25,
+                assembly_timeout: Duration::from_millis(100),
+            },
+            16,
+        );
+        let t0 = Instant::now();
+
+        let mut snapshots = Vec::new();
+        for frag in frags {
+            if let Some(pkt) = reasm.insert(&hdr, frag, t0).expect("insert") {
+                snapshots.push(pkt);
+            }
+        }
+
+        // Expect >=2 intermediate partial snapshots + 1 final complete packet.
+        assert!(
+            snapshots.len() >= 3,
+            "expected monotonic progressive snapshots + complete, got {}",
+            snapshots.len()
+        );
+        for pair in snapshots.windows(2) {
+            assert!(pair[0].is_partial);
+            assert!(
+                pair[1].contiguous_prefix_fragments > pair[0].contiguous_prefix_fragments,
+                "prefix must grow monotonically"
+            );
+            assert!(pair[1].received_prefix_bytes > pair[0].received_prefix_bytes);
+        }
+        let final_pkt = snapshots.last().expect("final");
+        assert!(!final_pkt.is_partial);
+        assert_eq!(final_pkt.received_fragments, final_pkt.total_fragments);
+        assert_eq!(final_pkt.packet.payload, payload);
+        assert_eq!(reasm.inflight_len(), 0);
+        assert_eq!(reasm.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_memory_amplification_fragments_and_enforces_byte_budget() {
+        let hdr = PacketHeader::new(FLAG_FRAGMENTED, 101, 1, 1_700_000_000_000, [0xFA; 32]);
+        let mut reasm = ReassemblyBuffer::with_byte_budget(
+            DeliveryPolicy::default(),
+            64,
+            MAX_FRAGMENTED_PAYLOAD_LEN,
+        );
+        let now = Instant::now();
+
+        // Crafted 20-byte fragment claiming 4 GiB total_payload_len must be rejected with 0 alloc.
+        let bomb = FragmentHeader {
+            msg_id: 1,
+            frag_idx: 0,
+            frag_total: 2,
+            total_payload_len: u32::MAX,
+            frag_offset: 0,
+        }
+        .encode_chunk(b"tiny");
+        assert!(reasm.insert(&hdr, bomb, now).is_err());
+        assert_eq!(reasm.inflight_len(), 0);
+        assert_eq!(reasm.inflight_bytes(), 0);
+
+        // Zero total_payload_len must also be rejected.
+        let zero_len = FragmentHeader {
+            msg_id: 2,
+            frag_idx: 0,
+            frag_total: 2,
+            total_payload_len: 0,
+            frag_offset: 0,
+        }
+        .encode_chunk(b"");
+        assert!(reasm.insert(&hdr, zero_len, now).is_err());
+
+        // Aggregate byte-budget eviction: two 10 MiB partial messages cannot exceed 16 MiB budget.
+        let ten_mib = 10 * 1024 * 1024u32;
+        let m1 = FragmentHeader {
+            msg_id: 10,
+            frag_idx: 0,
+            frag_total: 100,
+            total_payload_len: ten_mib,
+            frag_offset: 0,
+        }
+        .encode_chunk(b"aaaa");
+        let m2 = FragmentHeader {
+            msg_id: 11,
+            frag_idx: 0,
+            frag_total: 100,
+            total_payload_len: ten_mib,
+            frag_offset: 0,
+        }
+        .encode_chunk(b"bbbb");
+        assert!(reasm.insert(&hdr, m1, now).expect("m1").is_none());
+        assert_eq!(reasm.inflight_bytes(), ten_mib as usize);
+        assert!(reasm
+            .insert(&hdr, m2, now + Duration::from_millis(1))
+            .expect("m2")
+            .is_none());
+        assert_eq!(reasm.inflight_len(), 1);
+        assert_eq!(reasm.inflight_bytes(), ten_mib as usize);
     }
 }

@@ -10,6 +10,7 @@ from ._native import (
     compute_kb_hash,
 )
 from .bus import PeerStateEntry, SemanticAgentBus
+from .torch_bridge import restore_tensor_to_device, stage_tensor_for_send
 
 __all__ = [
     "DlpackTensor",
@@ -21,4 +22,6 @@ __all__ = [
     "PySemanticGate",
     "SemanticAgentBus",
     "compute_kb_hash",
+    "restore_tensor_to_device",
+    "stage_tensor_for_send",
 ]

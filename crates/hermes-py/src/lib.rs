@@ -8,7 +8,7 @@ mod dlpack;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hermes_net_core::{
@@ -188,6 +188,7 @@ impl PyHermesPort {
         peer_addrs=None,
         compress=false,
         partial_delivery_ratio=None,
+        progressive_step_ratio=None,
         assembly_timeout_ms=200,
         max_fragment_payload=DEFAULT_MAX_FRAGMENT_PAYLOAD,
         freshness_queue=false,
@@ -223,6 +224,7 @@ impl PyHermesPort {
         peer_addrs: Option<Vec<String>>,
         compress: bool,
         partial_delivery_ratio: Option<f32>,
+        progressive_step_ratio: Option<f32>,
         assembly_timeout_ms: u64,
         max_fragment_payload: usize,
         freshness_queue: bool,
@@ -329,12 +331,17 @@ impl PyHermesPort {
         }
 
         let assembly_timeout = Duration::from_millis(assembly_timeout_ms);
-        let policy = match partial_delivery_ratio {
-            Some(ratio) => DeliveryPolicy::PrefixPartial {
+        let policy = match (progressive_step_ratio, partial_delivery_ratio) {
+            (Some(step), min_opt) => DeliveryPolicy::ProgressivePrefix {
+                min_prefix_ratio: min_opt.unwrap_or(0.25).clamp(0.0, 1.0),
+                step_ratio: step.clamp(0.0, 1.0),
+                assembly_timeout,
+            },
+            (None, Some(ratio)) => DeliveryPolicy::PrefixPartial {
                 min_prefix_ratio: ratio.clamp(0.0, 1.0),
                 assembly_timeout,
             },
-            None => DeliveryPolicy::CompleteOnly { assembly_timeout },
+            (None, None) => DeliveryPolicy::CompleteOnly { assembly_timeout },
         };
         config = config.with_delivery_policy(policy);
 
@@ -747,7 +754,8 @@ impl PyHermesPort {
         peer_node_id=None,
         prefix_ratio=None,
         auto_adapt=false,
-        priority=DEFAULT_SEND_PRIORITY
+        priority=DEFAULT_SEND_PRIORITY,
+        ttl_ms=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn send_tensor(
@@ -762,6 +770,7 @@ impl PyHermesPort {
         prefix_ratio: Option<f32>,
         auto_adapt: bool,
         priority: u8,
+        ttl_ms: Option<u64>,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
         let target_node = match peer_node_id {
@@ -799,6 +808,7 @@ impl PyHermesPort {
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
             priority,
+            deadline: ttl_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
         };
         let sender = self.sender.clone();
         py.allow_threads(|| {
@@ -827,7 +837,8 @@ impl PyHermesPort {
         compress=None,
         critical=false,
         peer_node_id=None,
-        priority=DEFAULT_SEND_PRIORITY
+        priority=DEFAULT_SEND_PRIORITY,
+        ttl_ms=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn send_tokens(
@@ -839,6 +850,7 @@ impl PyHermesPort {
         critical: bool,
         peer_node_id: Option<Vec<u8>>,
         priority: u8,
+        ttl_ms: Option<u64>,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
         let options = SendOptions {
@@ -846,6 +858,7 @@ impl PyHermesPort {
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
             priority,
+            deadline: ttl_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
         };
         let target_node = match peer_node_id {
             Some(bytes) => Some(parse_node_id(&bytes)?),
@@ -870,7 +883,8 @@ impl PyHermesPort {
         compress=None,
         critical=false,
         peer_node_id=None,
-        priority=DEFAULT_SEND_PRIORITY
+        priority=DEFAULT_SEND_PRIORITY,
+        ttl_ms=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn send_raw(
@@ -882,6 +896,7 @@ impl PyHermesPort {
         critical: bool,
         peer_node_id: Option<Vec<u8>>,
         priority: u8,
+        ttl_ms: Option<u64>,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
         let options = SendOptions {
@@ -889,6 +904,7 @@ impl PyHermesPort {
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
             priority,
+            deadline: ttl_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
         };
         let target_node = match peer_node_id {
             Some(bytes) => Some(parse_node_id(&bytes)?),
@@ -1107,6 +1123,7 @@ impl PyHermesPort {
         dict.set_item("key_rotations_completed", snap.key_rotations_completed)?;
         dict.set_item("peer_migrations", snap.peer_migrations)?;
         dict.set_item("direct_upgrades_completed", snap.direct_upgrades_completed)?;
+        dict.set_item("packets_dropped_expired", snap.packets_dropped_expired)?;
         Ok(dict)
     }
 

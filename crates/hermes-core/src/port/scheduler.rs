@@ -6,16 +6,24 @@
 //! sequence-number loss gaps on the receiver.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 use crate::aois::OutboundQueuePolicy;
 use crate::packet::FLAG_CRITICAL_CONTROL;
 use crate::port::{OutboundRequest, SendTarget};
 
+#[inline]
+fn is_expired(req: &OutboundRequest, now: Instant) -> bool {
+    req.deadline.is_some_and(|dl| now >= dl)
+}
+
 /// Result of scheduling an outbound request into [`OutboundScheduler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EnqueueOutcome {
-    /// `true` if an older queued non-critical update for the same `(target, task_id)` was overwritten.
+    /// `true` if a live older queued non-critical update for the same `(target, task_id)` was overwritten.
     pub(super) superseded_stale: bool,
+    /// Number of already-expired requests purged while admitting this request.
+    pub(super) expired_dropped: u64,
 }
 
 struct FreshnessEntry {
@@ -66,8 +74,44 @@ impl OutboundScheduler {
         self.ready_critical.len() + self.ready_freshness_latest.len() + self.ready_fifo.len()
     }
 
-    /// Queues a request whose target peer(s) have not yet completed handshake.
-    pub(super) fn push_pending_handshake(&mut self, req: OutboundRequest) -> EnqueueOutcome {
+    #[inline]
+    pub(super) fn has_pending_outbound(&self) -> bool {
+        self.has_ready() || !self.pending_handshake.is_empty()
+    }
+
+    /// Purges all queued outbound requests whose monotonic [`OutboundRequest::deadline`] has
+    /// expired (`now >= deadline`), returning the number of dropped requests.
+    pub(super) fn purge_expired(&mut self, now: Instant) -> u64 {
+        let mut dropped = 0u64;
+
+        let before = self.pending_handshake.len();
+        self.pending_handshake.retain(|req| !is_expired(req, now));
+        dropped += (before - self.pending_handshake.len()) as u64;
+
+        let before = self.ready_critical.len();
+        self.ready_critical.retain(|req| !is_expired(req, now));
+        dropped += (before - self.ready_critical.len()) as u64;
+
+        let before = self.ready_freshness_latest.len();
+        self.ready_freshness_latest
+            .retain(|_, entry| !is_expired(&entry.req, now));
+        dropped += (before - self.ready_freshness_latest.len()) as u64;
+
+        let before = self.ready_fifo.len();
+        self.ready_fifo.retain(|req| !is_expired(req, now));
+        dropped += (before - self.ready_fifo.len()) as u64;
+
+        dropped
+    }
+
+    /// Queues a request whose target peer(s) have not yet completed handshake, pruning any
+    /// already-expired entries before applying capacity limits.
+    pub(super) fn push_pending_handshake_at(
+        &mut self,
+        req: OutboundRequest,
+        now: Instant,
+    ) -> EnqueueOutcome {
+        let mut expired_dropped = 0u64;
         let is_critical = (req.flags & FLAG_CRITICAL_CONTROL) != 0;
         if !is_critical && self.policy == OutboundQueuePolicy::FreshnessLatestPerTask {
             if let Some(existing) = self.pending_handshake.iter_mut().find(|q| {
@@ -75,11 +119,18 @@ impl OutboundScheduler {
                     && q.target == req.target
                     && q.task_id == req.task_id
             }) {
+                let was_expired = is_expired(existing, now);
                 *existing = req;
                 return EnqueueOutcome {
-                    superseded_stale: true,
+                    superseded_stale: !was_expired,
+                    expired_dropped: u64::from(was_expired),
                 };
             }
+        }
+        if self.pending_handshake.len() >= self.max_capacity {
+            let before = self.pending_handshake.len();
+            self.pending_handshake.retain(|q| !is_expired(q, now));
+            expired_dropped += (before - self.pending_handshake.len()) as u64;
         }
         if self.pending_handshake.len() >= self.max_capacity {
             self.pending_handshake.pop_front();
@@ -87,60 +138,99 @@ impl OutboundScheduler {
         self.pending_handshake.push_back(req);
         EnqueueOutcome {
             superseded_stale: false,
+            expired_dropped,
         }
     }
 
-    /// Extracts all pre-handshake requests whose targets are now deliverable, preserving
-    /// requests for peers whose handshakes are still in flight.
-    pub(super) fn drain_deliverable_pending<F>(&mut self, mut can_deliver: F) -> Vec<OutboundRequest>
+    #[cfg(test)]
+    pub(super) fn push_pending_handshake(&mut self, req: OutboundRequest) -> EnqueueOutcome {
+        self.push_pending_handshake_at(req, Instant::now())
+    }
+
+    /// Extracts all non-expired pre-handshake requests whose targets are now deliverable,
+    /// discarding expired requests and preserving requests for peers still handshaking.
+    /// Returns `(deliverable_requests, expired_dropped_count)`.
+    pub(super) fn drain_deliverable_pending_at<F>(
+        &mut self,
+        now: Instant,
+        mut can_deliver: F,
+    ) -> (Vec<OutboundRequest>, u64)
     where
         F: FnMut(&SendTarget) -> bool,
     {
         let mut ready = Vec::new();
+        let mut expired = 0u64;
         let count = self.pending_handshake.len();
         for _ in 0..count {
             let Some(req) = self.pending_handshake.pop_front() else {
                 break;
             };
+            if is_expired(&req, now) {
+                expired += 1;
+                continue;
+            }
             if can_deliver(&req.target) {
                 ready.push(req);
             } else {
                 self.pending_handshake.push_back(req);
             }
         }
-        ready
+        (ready, expired)
     }
 
-    /// Enqueues a deliverable request when the outbound writer channel is currently saturated.
-    pub(super) fn push_ready(&mut self, req: OutboundRequest) -> EnqueueOutcome {
+    /// Enqueues a deliverable request when the outbound writer channel is currently saturated,
+    /// purging already-expired entries first so dead packets never evict live updates.
+    pub(super) fn push_ready_at(&mut self, req: OutboundRequest, now: Instant) -> EnqueueOutcome {
+        let mut expired_dropped = 0u64;
         let is_critical = (req.flags & FLAG_CRITICAL_CONTROL) != 0;
         match self.policy {
             OutboundQueuePolicy::Fifo => {
+                if self.ready_fifo.len() >= self.max_capacity {
+                    let before = self.ready_fifo.len();
+                    self.ready_fifo.retain(|q| !is_expired(q, now));
+                    expired_dropped += (before - self.ready_fifo.len()) as u64;
+                }
                 if self.ready_fifo.len() >= self.max_capacity {
                     self.ready_fifo.pop_front();
                 }
                 self.ready_fifo.push_back(req);
                 EnqueueOutcome {
                     superseded_stale: false,
+                    expired_dropped,
                 }
             }
             OutboundQueuePolicy::FreshnessLatestPerTask => {
                 if is_critical {
+                    if self.ready_critical.len() >= self.max_capacity {
+                        let before = self.ready_critical.len();
+                        self.ready_critical.retain(|q| !is_expired(q, now));
+                        expired_dropped += (before - self.ready_critical.len()) as u64;
+                    }
                     if self.ready_critical.len() >= self.max_capacity {
                         self.ready_critical.pop_front();
                     }
                     self.ready_critical.push_back(req);
                     EnqueueOutcome {
                         superseded_stale: false,
+                        expired_dropped,
                     }
                 } else {
                     let key = (req.target, req.task_id);
                     if let Some(existing) = self.ready_freshness_latest.get_mut(&key) {
+                        let was_expired = is_expired(&existing.req, now);
                         existing.req = req;
                         EnqueueOutcome {
-                            superseded_stale: true,
+                            superseded_stale: !was_expired,
+                            expired_dropped: u64::from(was_expired),
                         }
                     } else {
+                        if self.ready_freshness_latest.len() >= self.max_capacity {
+                            let before = self.ready_freshness_latest.len();
+                            self.ready_freshness_latest
+                                .retain(|_, entry| !is_expired(&entry.req, now));
+                            expired_dropped +=
+                                (before - self.ready_freshness_latest.len()) as u64;
+                        }
                         if self.ready_freshness_latest.len() >= self.max_capacity {
                             let victim = self
                                 .ready_freshness_latest
@@ -157,6 +247,7 @@ impl OutboundScheduler {
                                     // Preserve higher-priority queued entries under saturation.
                                     return EnqueueOutcome {
                                         superseded_stale: false,
+                                        expired_dropped,
                                     };
                                 }
                                 self.ready_freshness_latest.remove(&victim_key);
@@ -168,6 +259,7 @@ impl OutboundScheduler {
                             .insert(key, FreshnessEntry { req, insert_seq });
                         EnqueueOutcome {
                             superseded_stale: false,
+                            expired_dropped,
                         }
                     }
                 }
@@ -175,16 +267,27 @@ impl OutboundScheduler {
         }
     }
 
-    /// Pops the highest-priority ready request:
+    #[cfg(test)]
+    pub(super) fn push_ready(&mut self, req: OutboundRequest) -> EnqueueOutcome {
+        self.push_ready_at(req, Instant::now())
+    }
+
+    /// Pops the highest-priority non-expired ready request at `now`, returning
+    /// `(request, expired_dropped_count)`:
     /// 1. `FLAG_CRITICAL_CONTROL` frames always preempt in strict FIFO order.
     /// 2. Under `FreshnessLatestPerTask`, non-critical frames dequeue in descending `priority`
     ///    order with FIFO tie-breaking within equal priority levels.
     /// 3. Under `Fifo`, frames dequeue in strict FIFO order.
-    pub(super) fn pop_ready(&mut self) -> Option<OutboundRequest> {
-        if let Some(crit) = self.ready_critical.pop_front() {
-            return Some(crit);
+    pub(super) fn pop_ready_at(&mut self, now: Instant) -> (Option<OutboundRequest>, u64) {
+        let mut expired = 0u64;
+        while let Some(crit) = self.ready_critical.pop_front() {
+            if is_expired(&crit, now) {
+                expired += 1;
+            } else {
+                return (Some(crit), expired);
+            }
         }
-        if !self.ready_freshness_latest.is_empty() {
+        while !self.ready_freshness_latest.is_empty() {
             let best_key = self
                 .ready_freshness_latest
                 .iter()
@@ -195,11 +298,30 @@ impl OutboundScheduler {
                         .then_with(|| b.insert_seq.cmp(&a.insert_seq))
                 })
                 .map(|(k, _)| *k);
-            if let Some(key) = best_key {
-                return self.ready_freshness_latest.remove(&key).map(|e| e.req);
+            let Some(key) = best_key else {
+                break;
+            };
+            if let Some(entry) = self.ready_freshness_latest.remove(&key) {
+                if is_expired(&entry.req, now) {
+                    expired += 1;
+                } else {
+                    return (Some(entry.req), expired);
+                }
             }
         }
-        self.ready_fifo.pop_front()
+        while let Some(req) = self.ready_fifo.pop_front() {
+            if is_expired(&req, now) {
+                expired += 1;
+            } else {
+                return (Some(req), expired);
+            }
+        }
+        (None, expired)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pop_ready(&mut self) -> Option<OutboundRequest> {
+        self.pop_ready_at(Instant::now()).0
     }
 }
 
@@ -221,6 +343,7 @@ mod tests {
             task_id,
             flags: if critical { FLAG_CRITICAL_CONTROL } else { 0 },
             priority,
+            deadline: None,
             payload: SemanticPayload::DiscreteTokens(vec![val]),
         }
     }
@@ -363,12 +486,69 @@ mod tests {
             2,
         ));
 
-        let ready_a = sched.drain_deliverable_pending(|t| *t == SendTarget::Peer(peer_a));
+        let now = Instant::now();
+        let (ready_a, exp_a) =
+            sched.drain_deliverable_pending_at(now, |t| *t == SendTarget::Peer(peer_a));
+        assert_eq!(exp_a, 0);
         assert_eq!(ready_a.len(), 1);
         assert_eq!(ready_a[0].payload, SemanticPayload::DiscreteTokens(vec![1]));
 
-        let ready_b = sched.drain_deliverable_pending(|t| *t == SendTarget::Peer(peer_b));
+        let (ready_b, exp_b) =
+            sched.drain_deliverable_pending_at(now, |t| *t == SendTarget::Peer(peer_b));
+        assert_eq!(exp_b, 0);
         assert_eq!(ready_b.len(), 1);
         assert_eq!(ready_b[0].payload, SemanticPayload::DiscreteTokens(vec![2]));
+    }
+
+    #[test]
+    fn scheduler_drops_expired_deadlines_before_dequeue() {
+        use std::time::Duration;
+
+        let mut sched = OutboundScheduler::new(OutboundQueuePolicy::FreshnessLatestPerTask, 16);
+        let t0 = Instant::now();
+
+        let mut expired_high = token_req(SendTarget::Broadcast, 1, false, 240, 10);
+        expired_high.deadline = Some(t0 + Duration::from_millis(10));
+
+        let mut valid_low = token_req(SendTarget::Broadcast, 2, false, 60, 20);
+        valid_low.deadline = Some(t0 + Duration::from_millis(200));
+
+        let mut expired_crit = token_req(SendTarget::Broadcast, 3, true, 255, 30);
+        expired_crit.deadline = Some(t0 + Duration::from_millis(5));
+
+        sched.push_ready(expired_high);
+        sched.push_ready(valid_low);
+        sched.push_ready(expired_crit);
+
+        let (popped, dropped) = sched.pop_ready_at(t0 + Duration::from_millis(50));
+        assert_eq!(dropped, 2, "expired critical + expired high-prio must be pruned");
+        let req = popped.expect("valid low-prio request survives");
+        assert_eq!(req.payload, SemanticPayload::DiscreteTokens(vec![20]));
+        assert_eq!(sched.ready_backlog(), 0);
+    }
+
+    #[test]
+    fn saturated_scheduler_purges_expired_slots_before_rejecting_live_requests() {
+        use std::time::Duration;
+
+        let mut sched = OutboundScheduler::new(OutboundQueuePolicy::FreshnessLatestPerTask, 16);
+        let t0 = Instant::now();
+
+        for tid in 0..16u32 {
+            let mut req = token_req(SendTarget::Broadcast, tid, false, 200, tid);
+            req.deadline = Some(t0 + Duration::from_millis(10));
+            sched.push_ready_at(req, t0);
+        }
+        assert_eq!(sched.ready_backlog(), 16);
+
+        // After all 16 high-priority slots expire, a lower-priority live request must be admitted.
+        let mut live_low = token_req(SendTarget::Broadcast, 99, false, 20, 999);
+        live_low.deadline = Some(t0 + Duration::from_secs(1));
+        let outcome = sched.push_ready_at(live_low, t0 + Duration::from_millis(50));
+        assert_eq!(outcome.expired_dropped, 16);
+        assert!(!outcome.superseded_stale);
+        assert_eq!(sched.ready_backlog(), 1);
+        let popped = sched.pop_ready_at(t0 + Duration::from_millis(50)).0.unwrap();
+        assert_eq!(popped.task_id, 99);
     }
 }

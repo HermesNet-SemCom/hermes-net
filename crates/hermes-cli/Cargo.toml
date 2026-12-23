@@ -1,0 +1,18 @@
+[package]
+name = "hermes-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Standalone zero-overhead operations CLI for Hermes-Net (relay daemon + OpenMetrics endpoint, LAN peer discovery, and loopback throughput diagnostics)."
+
+[[bin]]
+name = "hermes-cli"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+hermes-net = { path = "../.." }
+tokio.workspace = true

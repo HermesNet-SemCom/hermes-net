@@ -126,6 +126,7 @@ class SemanticAgentBus:
         prefix_ratio: Optional[float] = None,
         critical: bool = False,
         priority: int = 128,
+        ttl_ms: Optional[int] = None,
         force: bool = False,
     ) -> Dict[str, Any]:
         """Evaluates AoIS semantic gating (if configured) and transmits ``tensor`` when warranted.
@@ -175,6 +176,7 @@ class SemanticAgentBus:
                 prefix_ratio=eff_prefix,
                 auto_adapt=False,
                 priority=priority,
+                ttl_ms=ttl_ms,
             )
             self._steps_sent += 1
         else:

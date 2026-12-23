@@ -96,8 +96,8 @@ pub use fec::{
 };
 pub use fragment::{
     split_payload_into_fragments, DeliveryPolicy, FragmentHeader, ReassembledPacket,
-    ReassemblyBuffer, DEFAULT_MAX_FRAGMENT_PAYLOAD, FRAGMENT_HEADER_LEN,
-    MAX_FRAGMENTS_PER_MESSAGE,
+    ReassemblyBuffer, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_MAX_INFLIGHT_BYTES,
+    FRAGMENT_HEADER_LEN, MAX_FRAGMENTED_PAYLOAD_LEN, MAX_FRAGMENTS_PER_MESSAGE,
 };
 pub use observability::render_port_openmetrics;
 pub use packet::{

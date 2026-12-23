@@ -16,7 +16,7 @@ mod scheduler;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hermes_net_guard::{AlignmentPolicy, AlignmentStatus, NodeIdentity, SemanticProfile};
@@ -361,7 +361,8 @@ impl PeerViewSlot {
     }
 }
 
-/// Per-message transmission options controlling compression, criticality, priority, and task routing.
+/// Per-message transmission options controlling compression, criticality, priority, task routing,
+/// and optional deadline-aware pre-encryption expiration.
 #[derive(Debug, Clone, Copy)]
 pub struct SendOptions {
     /// Override target semantic task domain (defaults to the port's primary `task_id`).
@@ -373,6 +374,10 @@ pub struct SendOptions {
     /// Multi-level scheduling priority (`0..=255`, higher dequeues first under
     /// `OutboundQueuePolicy::FreshnessLatestPerTask`; default [`DEFAULT_SEND_PRIORITY`] = `128`).
     pub priority: u8,
+    /// Optional monotonic transmission deadline (inspired by CAPS-TDPC *arXiv:2604.11849*):
+    /// if the packet is still waiting in the outbound scheduler when `Instant::now() >= deadline`,
+    /// it is dropped **before** AEAD encryption and sequence-number allocation.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for SendOptions {
@@ -382,6 +387,7 @@ impl Default for SendOptions {
             compress: false,
             critical: false,
             priority: DEFAULT_SEND_PRIORITY,
+            deadline: None,
         }
     }
 }
@@ -413,6 +419,19 @@ impl SendOptions {
     /// Sets the numeric scheduling priority (`0..=255`, higher value = higher priority).
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Sets an explicit monotonic transmission deadline; messages past this deadline are pruned
+    /// before AEAD encryption and sequence allocation.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Convenience helper setting [`Self::deadline`] to `Instant::now().checked_add(ttl)`.
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.deadline = Instant::now().checked_add(ttl);
         self
     }
 }
@@ -688,6 +707,7 @@ pub(super) struct HermesPortStats {
     pub(super) key_rotations_completed: AtomicU64,
     pub(super) peer_migrations: AtomicU64,
     pub(super) direct_upgrades_completed: AtomicU64,
+    pub(super) packets_dropped_expired: AtomicU64,
     pub(super) queue_backlog: AtomicUsize,
 }
 
@@ -739,6 +759,8 @@ pub struct HermesPortStatsSnapshot {
     pub peer_migrations: u64,
     /// Total automatic relay-to-direct P2P upgrades completed via encrypted NAT hole-punching.
     pub direct_upgrades_completed: u64,
+    /// Outbound messages pruned before encryption because their [`SendOptions::deadline`] expired.
+    pub packets_dropped_expired: u64,
 }
 
 impl HermesPortStats {
@@ -766,6 +788,7 @@ impl HermesPortStats {
             key_rotations_completed: self.key_rotations_completed.load(Ordering::Relaxed),
             peer_migrations: self.peer_migrations.load(Ordering::Relaxed),
             direct_upgrades_completed: self.direct_upgrades_completed.load(Ordering::Relaxed),
+            packets_dropped_expired: self.packets_dropped_expired.load(Ordering::Relaxed),
         }
     }
 }
@@ -781,6 +804,7 @@ pub(super) struct OutboundRequest {
     pub(super) task_id: u32,
     pub(super) flags: u8,
     pub(super) priority: u8,
+    pub(super) deadline: Option<Instant>,
     pub(super) payload: SemanticPayload,
 }
 
@@ -1216,6 +1240,7 @@ impl HermesSender {
             task_id: options.task_id.unwrap_or(self.task_id),
             flags,
             priority: options.priority,
+            deadline: options.deadline,
             payload,
         };
         self.cmd_tx

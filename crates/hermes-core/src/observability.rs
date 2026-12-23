@@ -65,6 +65,7 @@ pub fn render_port_openmetrics(
          hermes_packets_dropped_total{{reason=\"malformed\"}} {}\n\
          hermes_packets_dropped_total{{reason=\"alignment\"}} {}\n\
          hermes_packets_dropped_total{{reason=\"routing\"}} {}\n\
+         hermes_packets_dropped_total{{reason=\"expired\"}} {}\n\
          # HELP hermes_bytes_sent_total Total wire bytes transmitted by plane.\n\
          # TYPE hermes_bytes_sent_total counter\n\
          hermes_bytes_sent_total{{plane=\"data\"}} {}\n\
@@ -110,6 +111,7 @@ pub fn render_port_openmetrics(
         stats.packets_dropped_malformed,
         stats.packets_dropped_alignment,
         stats.packets_skipped_routing,
+        stats.packets_dropped_expired,
         stats.data_bytes_sent,
         stats.control_bytes_sent,
         stats.data_bytes_recv,
@@ -238,6 +240,7 @@ mod tests {
     fn openmetrics_renders_global_and_per_peer_series() {
         let stats = HermesPortStatsSnapshot {
             packets_sent: 42,
+            packets_dropped_expired: 5,
             fec_fragments_recovered: 7,
             direct_upgrades_completed: 1,
             active_peers: 1,
@@ -258,6 +261,7 @@ mod tests {
 
         let text = render_port_openmetrics(&stats, 3, &peers, &[advice]);
         assert!(text.contains("hermes_packets_sent_total 42"));
+        assert!(text.contains("hermes_packets_dropped_total{reason=\"expired\"} 5"));
         assert!(text.contains("hermes_fec_fragments_recovered_total 7"));
         assert!(text.contains("hermes_direct_upgrades_completed_total 1"));
         assert!(text.contains("hermes_outbound_queue_backlog 3"));

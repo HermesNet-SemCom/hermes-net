@@ -383,10 +383,6 @@ async fn run_wire_writer<T: Transport>(
                         let pacing = fragment_pacing
                             .filter(|p| p.burst_fragments > 0 && !p.pace_delay.is_zero() && total > p.burst_fragments);
                         for (idx, frame) in frames.into_iter().enumerate() {
-                            // Interleave at most one urgent control frame per fragment (no starvation).
-                            if let Ok(ctrl) = ctrl_rx.try_recv() {
-                                emit_wire_frame(transport.as_ref(), ctrl, &stats).await;
-                            }
                             emit_wire_frame(transport.as_ref(), frame, &stats).await;
                             if let Some(p) = pacing {
                                 if (idx + 1) % p.burst_fragments == 0 && idx + 1 < total {
@@ -607,6 +603,7 @@ impl<T: Transport> PortDriver<T> {
             let has_inflight_fragments =
                 self.peers.values().any(|p| p.reassembler.inflight_len() > 0);
             let has_ready_scheduled = self.scheduler.has_ready();
+            let has_pending_outbound = self.scheduler.has_pending_outbound();
             let has_active_peers = !self.peers.is_empty();
             let has_pending_sub_sync_retries = self
                 .peers
@@ -632,8 +629,14 @@ impl<T: Transport> PortDriver<T> {
                 }
 
                 Ok(permit) = self.data_wire_tx.clone().reserve_owned(), if has_ready_scheduled => {
-                    if let Some(req) = self.scheduler.pop_ready() {
-                        self.sync_backlog();
+                    let (maybe_req, expired) = self.scheduler.pop_ready_at(Instant::now());
+                    if expired > 0 {
+                        self.stats
+                            .packets_dropped_expired
+                            .fetch_add(expired, Ordering::Relaxed);
+                    }
+                    self.sync_backlog();
+                    if let Some(req) = maybe_req {
                         self.send_with_permit(&req, permit);
                     }
                 }
@@ -642,8 +645,19 @@ impl<T: Transport> PortDriver<T> {
                     self.retry_pending_dials();
                 }
 
-                _ = reassembly_tick.tick(), if has_inflight_fragments => {
-                    self.flush_expired_fragments();
+                _ = reassembly_tick.tick(), if has_inflight_fragments || has_pending_outbound => {
+                    if has_inflight_fragments {
+                        self.flush_expired_fragments();
+                    }
+                    if has_pending_outbound {
+                        let expired = self.scheduler.purge_expired(Instant::now());
+                        if expired > 0 {
+                            self.stats
+                                .packets_dropped_expired
+                                .fetch_add(expired, Ordering::Relaxed);
+                            self.sync_backlog();
+                        }
+                    }
                 }
 
                 _ = telemetry_tick.tick(), if telemetry_enabled && has_active_peers => {
@@ -710,6 +724,20 @@ impl<T: Transport> PortDriver<T> {
         });
     }
 
+    /// Enqueues an encrypted control/telemetry frame while preserving per-peer `send_seq` wire
+    /// ordering behind any already-queued data batches (preventing a higher-`seq` control frame
+    /// from jumping ahead of a multi-fragment tensor and advancing the peer's 64-bit `ReplayFilter`
+    /// window past in-flight fragments). Falls back to the dedicated control lane if the data lane
+    /// is saturated so liveness heartbeats and telemetry are never starved under backpressure.
+    #[inline]
+    fn enqueue_encrypted_control(&self, wire: WireFrame) {
+        if let Err(mpsc::error::TrySendError::Full(WireBatch::Single(w))) =
+            self.data_wire_tx.try_send(WireBatch::Single(wire))
+        {
+            let _ = self.ctrl_wire_tx.try_send(w);
+        }
+    }
+
     fn send_endpoint_offer_to(&mut self, peer_node_id: [u8; 32]) {
         if self.config.direct_upgrade_interval.is_none() {
             return;
@@ -722,13 +750,14 @@ impl<T: Transport> PortDriver<T> {
             return;
         };
         let now = now_ms();
-        if let Some(peer) = self.peers.get_mut(&peer_node_id) {
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        let wire = self.peers.get_mut(&peer_node_id).and_then(|peer| {
             peer.last_offer_sent_at = Some(Instant::now());
-            if let Some(wire) =
-                peer.seal_control_plane_body(self.my_node_id, self.config.task_id, now, encoded)
-            {
-                let _ = self.ctrl_wire_tx.try_send(wire);
-            }
+            peer.seal_control_plane_body(my_id, task_id, now, encoded)
+        });
+        if let Some(wire) = wire {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -741,23 +770,24 @@ impl<T: Transport> PortDriver<T> {
         .encode() else {
             return;
         };
-        let Some(peer) = self.peers.get_mut(&peer_node_id) else {
-            return;
-        };
-        let targets = peer.direct_candidates.clone();
-        for cand in targets {
-            if cand.starts_with("relay://") {
-                continue;
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
+        let mut wires = Vec::new();
+        if let Some(peer) = self.peers.get_mut(&peer_node_id) {
+            let targets = peer.direct_candidates.clone();
+            for cand in targets {
+                if cand.starts_with("relay://") {
+                    continue;
+                }
+                if let Some(wire) =
+                    peer.seal_control_plane_to_addr(cand, my_id, task_id, now, encoded.clone())
+                {
+                    wires.push(wire);
+                }
             }
-            if let Some(wire) = peer.seal_control_plane_to_addr(
-                cand,
-                self.my_node_id,
-                self.config.task_id,
-                now,
-                encoded.clone(),
-            ) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
-            }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -804,17 +834,20 @@ impl<T: Transport> PortDriver<T> {
                 .ok();
             for (node_id, old_addr, relay_addr) in fallbacks {
                 self.record_address_migration(node_id, old_addr, &relay_addr);
-                if let (Some(encoded), Some(peer)) =
+                let wire = if let (Some(encoded), Some(peer)) =
                     (hb_encoded.as_ref(), self.peers.get_mut(&node_id))
                 {
-                    if let Some(wire) = peer.seal_control_plane_body(
+                    peer.seal_control_plane_body(
                         self.my_node_id,
                         self.config.task_id,
                         now,
                         encoded.clone(),
-                    ) {
-                        let _ = self.ctrl_wire_tx.try_send(wire);
-                    }
+                    )
+                } else {
+                    None
+                };
+                if let Some(wire) = wire {
+                    self.enqueue_encrypted_control(wire);
                 }
             }
         }
@@ -1560,16 +1593,22 @@ impl<T: Transport> PortDriver<T> {
                     .encode()
                     {
                         let now = now_ms();
-                        if let Some(peer) = self.peers.get_mut(&verified_header.source_node) {
-                            if let Some(wire) = peer.seal_control_plane_to_addr(
-                                src_addr.to_string(),
-                                self.my_node_id,
-                                self.config.task_id,
-                                now,
-                                encoded,
-                            ) {
-                                let _ = self.ctrl_wire_tx.try_send(wire);
-                            }
+                        let my_id = self.my_node_id;
+                        let task_id = self.config.task_id;
+                        let wire = self
+                            .peers
+                            .get_mut(&verified_header.source_node)
+                            .and_then(|peer| {
+                                peer.seal_control_plane_to_addr(
+                                    src_addr.to_string(),
+                                    my_id,
+                                    task_id,
+                                    now,
+                                    encoded,
+                                )
+                            });
+                        if let Some(wire) = wire {
+                            self.enqueue_encrypted_control(wire);
                         }
                     }
                 }
@@ -1595,16 +1634,17 @@ impl<T: Transport> PortDriver<T> {
             }
         };
 
+        let my_id = self.my_node_id;
+        let task_id = self.config.task_id;
         let Some(peer) = self.peers.get_mut(&peer_node_id) else {
             return;
         };
 
         if !frame.is_echo {
             let echo = peer.telemetry.build_echo(&frame);
-            if let Some(wire) =
-                peer.seal_telemetry_frame(self.my_node_id, self.config.task_id, now, &echo)
-            {
-                let _ = self.ctrl_wire_tx.try_send(wire);
+            let wire = peer.seal_telemetry_frame(my_id, task_id, now, &echo);
+            if let Some(wire) = wire {
+                self.enqueue_encrypted_control(wire);
             }
         } else {
             peer.telemetry.record_echo(&frame, now);
@@ -1621,10 +1661,16 @@ impl<T: Transport> PortDriver<T> {
         let Some(peer) = self.peers.get_mut(&verified_header.source_node) else {
             return;
         };
-        match peer
+        let res = peer
             .reassembler
-            .insert_fec_parity(verified_header, body, Instant::now())
-        {
+            .insert_fec_parity(verified_header, body, Instant::now());
+        let fec_recovered = peer.reassembler.take_newly_recovered_fec_fragments();
+        if fec_recovered > 0 {
+            self.stats
+                .fec_fragments_recovered
+                .fetch_add(fec_recovered, Ordering::Relaxed);
+        }
+        match res {
             Ok(Some(reassembled)) => self.deliver_reassembled(reassembled),
             Ok(None) => {}
             Err(err) => {
@@ -1645,10 +1691,16 @@ impl<T: Transport> PortDriver<T> {
         let Some(peer) = self.peers.get_mut(&verified_header.source_node) else {
             return;
         };
-        match peer
+        let res = peer
             .reassembler
-            .insert(verified_header, body, Instant::now())
-        {
+            .insert(verified_header, body, Instant::now());
+        let fec_recovered = peer.reassembler.take_newly_recovered_fec_fragments();
+        if fec_recovered > 0 {
+            self.stats
+                .fec_fragments_recovered
+                .fetch_add(fec_recovered, Ordering::Relaxed);
+        }
+        match res {
             Ok(Some(reassembled)) => self.deliver_reassembled(reassembled),
             Ok(None) => {}
             Err(err) => {
@@ -1697,11 +1749,6 @@ impl<T: Transport> PortDriver<T> {
                 .partial_packets_delivered
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if reassembled.fec_recovered_fragments > 0 {
-            self.stats
-                .fec_fragments_recovered
-                .fetch_add(reassembled.fec_recovered_fragments as u64, Ordering::Relaxed);
-        }
         let received = ReceivedPacket::from_reassembled(reassembled);
         if self.inbound_tx.try_send(received).is_err() {
             warn!("HermesPort inbound channel full; dropping reassembled packet");
@@ -1723,11 +1770,15 @@ impl<T: Transport> PortDriver<T> {
         let ts = now_ms();
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
+        let mut wires = Vec::with_capacity(self.peers.len());
         for peer in self.peers.values_mut() {
             let probe = peer.telemetry.build_probe(ts);
             if let Some(wire) = peer.seal_telemetry_frame(my_id, task_id, ts, &probe) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
+                wires.push(wire);
             }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
         self.sync_link_metrics();
     }
@@ -1748,10 +1799,12 @@ impl<T: Transport> PortDriver<T> {
         let ts = now_ms();
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
-        if let Some(peer) = self.peers.get_mut(&peer_node_id) {
-            if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
-            }
+        let wire = self
+            .peers
+            .get_mut(&peer_node_id)
+            .and_then(|peer| peer.seal_control_plane_body(my_id, task_id, ts, encoded));
+        if let Some(wire) = wire {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -1765,13 +1818,17 @@ impl<T: Transport> PortDriver<T> {
         let ts = now_ms();
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
+        let mut wires = Vec::with_capacity(self.peers.len());
         for peer in self.peers.values_mut() {
             if arm_retries {
                 peer.pending_sub_sync_retries = SUBSCRIPTION_SYNC_BURST_RETRIES;
             }
             if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
+                wires.push(wire);
             }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -1782,14 +1839,18 @@ impl<T: Transport> PortDriver<T> {
         let ts = now_ms();
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
+        let mut wires = Vec::new();
         for peer in self.peers.values_mut() {
             if peer.pending_sub_sync_retries == 0 {
                 continue;
             }
             peer.pending_sub_sync_retries -= 1;
             if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
+                wires.push(wire);
             }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -1800,10 +1861,14 @@ impl<T: Transport> PortDriver<T> {
         };
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
+        let mut wires = Vec::with_capacity(self.peers.len());
         for peer in self.peers.values_mut() {
             if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone()) {
-                let _ = self.ctrl_wire_tx.try_send(wire);
+                wires.push(wire);
             }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -1823,11 +1888,12 @@ impl<T: Transport> PortDriver<T> {
         let ts = now_ms();
         let my_id = self.my_node_id;
         let task_id = self.config.task_id;
+        let mut wires = Vec::new();
         match target {
             SendTarget::Peer(node_id) => {
                 if let Some(peer) = self.peers.get_mut(&node_id) {
                     if let Some(wire) = peer.seal_control_plane_body(my_id, task_id, ts, encoded) {
-                        let _ = self.ctrl_wire_tx.try_send(wire);
+                        wires.push(wire);
                     }
                 }
             }
@@ -1836,10 +1902,13 @@ impl<T: Transport> PortDriver<T> {
                     if let Some(wire) =
                         peer.seal_control_plane_body(my_id, task_id, ts, encoded.clone())
                     {
-                        let _ = self.ctrl_wire_tx.try_send(wire);
+                        wires.push(wire);
                     }
                 }
             }
+        }
+        for wire in wires {
+            self.enqueue_encrypted_control(wire);
         }
     }
 
@@ -1899,22 +1968,43 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn flush_ready_outbound(&mut self) {
+        let now = Instant::now();
         let peers = &self.peers;
-        let deliverable = self.scheduler.drain_deliverable_pending(|target| match target {
-            SendTarget::Broadcast => !peers.is_empty(),
-            SendTarget::Peer(id) => peers.contains_key(id),
-        });
+        let (deliverable, expired) =
+            self.scheduler
+                .drain_deliverable_pending_at(now, |target| match target {
+                    SendTarget::Broadcast => !peers.is_empty(),
+                    SendTarget::Peer(id) => peers.contains_key(id),
+                });
+        if expired > 0 {
+            self.stats
+                .packets_dropped_expired
+                .fetch_add(expired, Ordering::Relaxed);
+        }
         for req in deliverable {
             self.schedule_or_send_ready(req);
         }
     }
 
     fn dispatch_outbound(&mut self, req: OutboundRequest) {
+        let now = Instant::now();
+        if req.deadline.is_some_and(|dl| now >= dl) {
+            self.stats
+                .packets_dropped_expired
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !self.can_deliver(&req.target) {
-            if self.scheduler.push_pending_handshake(req).superseded_stale {
+            let outcome = self.scheduler.push_pending_handshake_at(req, now);
+            if outcome.superseded_stale {
                 self.stats
                     .packets_superseded_stale
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.expired_dropped > 0 {
+                self.stats
+                    .packets_dropped_expired
+                    .fetch_add(outcome.expired_dropped, Ordering::Relaxed);
             }
             return;
         }
@@ -1931,10 +2021,16 @@ impl<T: Transport> PortDriver<T> {
             }
         }
 
-        if self.scheduler.push_ready(req).superseded_stale {
+        let outcome = self.scheduler.push_ready_at(req, Instant::now());
+        if outcome.superseded_stale {
             self.stats
                 .packets_superseded_stale
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.expired_dropped > 0 {
+            self.stats
+                .packets_dropped_expired
+                .fetch_add(outcome.expired_dropped, Ordering::Relaxed);
         }
         self.sync_backlog();
     }
@@ -1987,6 +2083,12 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn send_with_permit(&mut self, req: &OutboundRequest, permit: mpsc::OwnedPermit<WireBatch>) {
+        if req.deadline.is_some_and(|dl| Instant::now() >= dl) {
+            self.stats
+                .packets_dropped_expired
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let routing_policy = self.config.routing_policy;
         let skip_misaligned = self.config.skip_misaligned_broadcast;
 

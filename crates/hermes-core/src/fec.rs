@@ -33,7 +33,7 @@ use std::sync::OnceLock;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{HermesError, HermesResult};
-use crate::fragment::MAX_FRAGMENTS_PER_MESSAGE;
+use crate::fragment::{MAX_FRAGMENTED_PAYLOAD_LEN, MAX_FRAGMENTS_PER_MESSAGE};
 
 /// Size in bytes of the big-endian [`FecParityHeader`] encrypted inside each `FLAG_FEC_PARITY` frame.
 pub const FEC_PARITY_HEADER_LEN: usize = 16;
@@ -181,9 +181,13 @@ impl FecParityHeader {
         let min_total = ((frag_total as usize).saturating_sub(1)).saturating_mul(chunk_size);
         let max_total = (frag_total as usize).saturating_mul(chunk_size);
         let total = total_payload_len as usize;
-        if total == 0 || total <= min_total || total > max_total {
+        if total == 0
+            || total > MAX_FRAGMENTED_PAYLOAD_LEN
+            || total <= min_total
+            || total > max_total
+        {
             return Err(HermesError::MalformedPacket(format!(
-                "FEC chunk_size={chunk_size} incompatible with frag_total={frag_total}, total_payload_len={total_payload_len}"
+                "FEC chunk_size={chunk_size} incompatible with frag_total={frag_total}, total_payload_len={total_payload_len} (max={MAX_FRAGMENTED_PAYLOAD_LEN})"
             )));
         }
 
