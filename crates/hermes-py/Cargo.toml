@@ -26,4 +26,4 @@ pyo3.workspace = true
 tokio.workspace = true
 
 [build-dependencies]
-pyo3-build-config = "0.22"
+pyo3-build-config = "0.30"
