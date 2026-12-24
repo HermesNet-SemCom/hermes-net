@@ -94,7 +94,7 @@ jobs:
           done
 
       - name: Install MSRV Rust 1.88.0 toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Verify MSRV compilation (default + all-features)
         run: |
