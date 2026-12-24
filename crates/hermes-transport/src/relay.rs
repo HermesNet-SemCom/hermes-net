@@ -220,6 +220,7 @@ impl Default for RelayServerConfig {
 
 /// Runtime telemetry snapshot exported by [`RelayServer::stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct RelayServerStats {
     /// Total valid Ed25519-signed registrations processed.

@@ -2,6 +2,7 @@
 name = "hermes-net-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -10,6 +11,17 @@ keywords.workspace = true
 categories.workspace = true
 description = "Semantic packet envelope, quantization, Prefix UEP-FEC, AoIS gating, control plane, link telemetry, and HermesPort runtime for Hermes-Net."
 
+[features]
+default = []
+serde = ["dep:serde", "hermes-net-guard/serde", "hermes-net-transport/serde"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
 [dependencies]
 bytes.workspace = true
 chacha20poly1305.workspace = true
@@ -17,6 +29,7 @@ half.workspace = true
 hermes-net-guard.workspace = true
 hermes-net-transport.workspace = true
 lz4_flex.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

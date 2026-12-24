@@ -54,7 +54,8 @@ pub use quic::{QuicTransport, QuicTransportConfig, DEFAULT_QUIC_MAX_DATAGRAM_LEN
 pub use relay::{
     format_relay_addr, parse_relay_addr, RelayServer, RelayServerConfig, RelayServerStats,
     RelayTransport, RelayTransportConfig, MAX_RELAY_PAYLOAD_LEN, RELAY_ENVELOPE_HEADER_LEN,
-    RELAY_MAGIC, RELAY_REGISTER_ACK_V2_LEN, RELAY_VERSION,
+    RELAY_MAGIC, RELAY_REGISTER_ACK_LEN, RELAY_REGISTER_ACK_V2_LEN, RELAY_REGISTER_LEN,
+    RELAY_VERSION,
 };
 #[cfg(unix)]
 pub use shm::{

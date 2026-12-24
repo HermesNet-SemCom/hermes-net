@@ -39,6 +39,8 @@ const HERMES_FLAG_CRITICAL_CONTROL: u8 = 0x02;
 
 /// Scheduling policy governing how [`MultiPathTransport`] selects paths for non-critical traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum MultiPathPolicy {
     /// Route standard packets to the highest-priority healthy path; fail over automatically on
     /// errors or explicit health downgrades.
@@ -78,6 +80,7 @@ impl Default for MultiPathConfig {
 
 /// Per-path runtime telemetry snapshot exported by [`MultiPathTransport::stats`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct PathStats {
     /// Human-readable path identifier (e.g. `"wifi"`, `"5g"`, `"relay"`).
@@ -96,6 +99,7 @@ pub struct PathStats {
 
 /// Aggregate multi-path telemetry snapshot exported by [`MultiPathTransport::stats`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct MultiPathStats {
     /// Per-path counters in priority order.

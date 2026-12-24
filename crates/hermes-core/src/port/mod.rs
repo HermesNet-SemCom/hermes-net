@@ -129,6 +129,7 @@ impl KeyRotationPolicy {
 /// Subscribe via [`HermesPort::subscribe_events`] or [`HermesSender::subscribe_events`]. When no
 /// subscribers are attached, event dispatch is short-circuited with zero allocation overhead.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum PeerEvent {
     /// A new remote peer completed its initial authenticated X25519 + Ed25519 handshake.
@@ -208,6 +209,7 @@ pub enum PeerEvent {
 /// zero-wire-cost metadata allows neural decoders to apply erasure-aware weighting or localized
 /// repair over partially delivered `LatentTensor` payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct DeliveryMeta {
     /// `true` if delivered via [`DeliveryPolicy::PrefixPartial`] with zero-filled trailing chunks.
@@ -298,6 +300,7 @@ impl ReceivedPacket {
 
 /// Broadcast routing policy governing which authenticated peers receive outbound broadcast packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum RoutingPolicy {
     /// Broadcasts to all currently authenticated peers (default; 100% compatible with `v0.1`–`v0.4`).
@@ -314,6 +317,7 @@ pub enum RoutingPolicy {
 
 /// Public descriptor of an authenticated peer currently connected to a [`HermesPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct PeerInfo {
     /// Peer's authenticated 32-byte Ed25519 public key (Node ID).
@@ -713,6 +717,7 @@ pub(super) struct HermesPortStats {
 
 /// Immutable snapshot of [`HermesPort`] runtime and security telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct HermesPortStatsSnapshot {
     /// Total semantic messages encrypted and transmitted across all peers.

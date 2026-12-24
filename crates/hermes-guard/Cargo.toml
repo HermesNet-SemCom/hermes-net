@@ -2,6 +2,7 @@
 name = "hermes-net-guard"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -10,12 +11,24 @@ keywords.workspace = true
 categories.workspace = true
 description = "Cryptographic identity, forward-secret handshake, typestate AEAD, and replay protection for Hermes-Net."
 
+[features]
+default = []
+serde = ["dep:serde"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
 [dependencies]
 bytes.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 hkdf.workspace = true
 rand.workspace = true
+serde = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true

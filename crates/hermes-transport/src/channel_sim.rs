@@ -28,6 +28,7 @@ pub const DEFAULT_BUCKET_BURST_BYTES: usize = 8 * 1024;
 
 /// Correlated or memoryless packet-erasure model driving [`ChannelSimTransport`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum LossModel {
     /// Lossless channel (no stochastic packet erasure; delay and bandwidth shaping still apply).
@@ -69,6 +70,7 @@ pub enum LossModel {
 
 /// Behavior when a transmitted datagram exceeds the configured token-bucket bandwidth cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum BandwidthMode {
     /// Drop the datagram immediately when insufficient tokens are available (models bottleneck
@@ -228,6 +230,7 @@ impl ChannelSimConfig {
 
 /// Cumulative runtime telemetry captured by [`ChannelSimTransport`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ChannelSimStats {
     /// Total outbound datagrams submitted to `send_packet`.

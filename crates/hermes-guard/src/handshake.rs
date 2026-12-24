@@ -38,6 +38,7 @@ pub const HANDSHAKE_EXT_MSG_LEN: usize = HANDSHAKE_MSG_LEN + SEMANTIC_PROFILE_LE
 /// caps semantic fidelity even over noiseless links), this compact 42-byte descriptor lets
 /// peers detect version drift or ontology incompatibility before exchanging latent tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SemanticProfile {
     /// SHA-256 digest of the node's shared knowledge base, discrete codebook, or encoder checkpoint.
     pub kb_hash: [u8; 32],
@@ -117,6 +118,7 @@ impl SemanticProfile {
 
 /// Result of comparing local and remote [`SemanticProfile`] metadata during handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum AlignmentStatus {
     /// Both peers advertised compatible ontologies, identical `kb_hash`, identical
@@ -175,6 +177,7 @@ impl AlignmentStatus {
 
 /// Configurable handshake gate governing how a node handles semantic alignment outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum AlignmentPolicy {
     /// Accept all cryptographically authenticated peers, logging drift/mismatch and exposing

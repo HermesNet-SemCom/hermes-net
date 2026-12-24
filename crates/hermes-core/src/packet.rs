@@ -398,9 +398,14 @@ impl SemanticPacket {
         cipher: &ChaCha20Poly1305,
     ) -> HermesResult<Bytes> {
         let (effective_header, body_to_encrypt) = prepare_compressed_body(header, body);
-        let header_bytes = effective_header.to_bytes().to_vec();
-        let plain = GuardedPacket::new(header_bytes, body_to_encrypt);
-        Ok(plain.encrypt_to_wire(cipher, effective_header.sequence_id)?)
+        let header_aad = effective_header.to_bytes();
+        Ok(GuardedPacket::seal_aad_to_wire(
+            &header_aad,
+            &body_to_encrypt,
+            cipher,
+            effective_header.sequence_id,
+        )?
+        .into_bytes())
     }
 
     /// Parses raw wire bytes, authenticates AEAD BEFORE updating `replay_filter`, decompresses
@@ -412,10 +417,17 @@ impl SemanticPacket {
         replay_filter: &mut ReplayFilter,
         current_time_ms: u64,
     ) -> HermesResult<(PacketHeader, Bytes)> {
-        let encrypted = GuardedPacket::<Encrypted>::from_wire_bytes(wire)?;
-        let header = PacketHeader::from_bytes(&encrypted.header_bytes)?;
+        if wire.len() < hermes_net_guard::MIN_ENCRYPTED_WIRE_LEN {
+            return Err(GuardError::InvalidFrame(format!(
+                "wire packet too short: expected >= {} bytes, got {}",
+                hermes_net_guard::MIN_ENCRYPTED_WIRE_LEN,
+                wire.len()
+            ))
+            .into());
+        }
+        // Parse header zero-copy and enforce timestamp/replay pre-checks BEFORE any heap alloc.
+        let header = PacketHeader::from_bytes(&wire[0..PACKET_HEADER_SIZE])?;
 
-        // Fast non-mutating timestamp & replay pre-checks before AEAD work.
         if current_time_ms.abs_diff(header.timestamp_ms) > replay_filter.max_time_drift_ms() {
             return Err(GuardError::TimeDriftExceeded {
                 timestamp_ms: header.timestamp_ms,
@@ -431,8 +443,9 @@ impl SemanticPacket {
             .into());
         }
 
-        // Authenticate and decrypt BEFORE mutating the sliding window.
-        let plain = encrypted.decrypt(cipher, header.sequence_id)?;
+        // Authenticate and decrypt directly from wire slice BEFORE mutating the sliding window.
+        let plain_body =
+            GuardedPacket::<Encrypted>::decrypt_from_wire(&wire, cipher, header.sequence_id)?;
 
         // Commit accepted sequence to the sliding replay window.
         if !replay_filter.check_and_update(
@@ -446,7 +459,7 @@ impl SemanticPacket {
             .into());
         }
 
-        let body = maybe_decompress_body(&header, plain.body)?;
+        let body = maybe_decompress_body(&header, plain_body)?;
         Ok((header, body))
     }
 

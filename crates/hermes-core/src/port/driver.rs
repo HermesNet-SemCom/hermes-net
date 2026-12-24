@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
 use hermes_net_guard::{
-    cipher_from_key, AlignmentStatus, Encrypted, GuardError, GuardedPacket, HandshakeSession,
-    NodeIdentity, ReplayFilter, SemanticProfile, SignedHandshakeMessage, HANDSHAKE_EXT_MSG_LEN,
+    cipher_from_key, AlignmentStatus, GuardError, GuardedPacket, HandshakeSession, NodeIdentity,
+    ReplayFilter, SealedWireFrame, SemanticProfile, SignedHandshakeMessage, HANDSHAKE_EXT_MSG_LEN,
     HANDSHAKE_MSG_LEN,
 };
 use hermes_net_transport::Transport;
@@ -30,7 +30,7 @@ use tracing::{debug, trace, warn};
 use crate::aois::OutboundQueuePolicy;
 use crate::control::{ControlFrame, ControlMessage, MAX_SUBSCRIBED_TASKS};
 use crate::error::HermesResult;
-use crate::fec::{generate_prefix_fec_shards, FecConfig};
+use crate::fec::generate_prefix_fec_shards;
 use crate::fragment::{
     split_payload_into_fragments, DeliveryPolicy, ReassembledPacket, ReassemblyBuffer,
 };
@@ -68,7 +68,7 @@ impl Drop for TaskAbortGuard {
 enum WireFrame {
     EncryptedData {
         peer_addr: String,
-        packet: GuardedPacket<Encrypted>,
+        packet: SealedWireFrame,
         count_message: bool,
         is_control: bool,
         count_control_frame: bool,
@@ -111,7 +111,6 @@ struct PeerSession {
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
     send_seq: u64,
-    msg_id_counter: u32,
     replay_filter: ReplayFilter,
     reassembler: ReassemblyBuffer,
     telemetry: PeerTelemetryTracker,
@@ -136,8 +135,9 @@ impl PeerSession {
     ) -> Option<WireFrame> {
         let seq = self.next_send_seq()?;
         let hdr = PacketHeader::new(FLAG_TELEMETRY, task_id, seq, now, my_node_id);
-        let plain = GuardedPacket::new(hdr.to_bytes().to_vec(), frame.encode());
-        let packet = plain.encrypt(&self.send_cipher, seq).ok()?;
+        let body = frame.encode();
+        let packet =
+            GuardedPacket::seal_aad_to_wire(&hdr.to_bytes(), &body, &self.send_cipher, seq).ok()?;
         Some(WireFrame::EncryptedData {
             peer_addr: self.peer_addr.clone(),
             packet,
@@ -171,8 +171,9 @@ impl PeerSession {
     ) -> Option<WireFrame> {
         let seq = self.next_send_seq()?;
         let hdr = PacketHeader::new(FLAG_CONTROL_PLANE, task_id, seq, now, my_node_id);
-        let plain = GuardedPacket::new(hdr.to_bytes().to_vec(), encoded_body);
-        let packet = plain.encrypt(&self.send_cipher, seq).ok()?;
+        let packet =
+            GuardedPacket::seal_aad_to_wire(&hdr.to_bytes(), &encoded_body, &self.send_cipher, seq)
+                .ok()?;
         Some(WireFrame::EncryptedData {
             peer_addr: dest_addr,
             packet,
@@ -284,22 +285,28 @@ impl PendingHandshake {
     }
 }
 
-/// Prepared outbound transmission unit computed once before multi-peer fan-out.
+/// Prepared outbound transmission unit computed ONCE before multi-peer fan-out, avoiding
+/// redundant serialization, LZ4 compression, fragmentation, and GF(2⁸) Reed-Solomon encoding
+/// across every destination peer in a broadcast mesh.
 enum PreparedPayload {
     /// Fits within a single UDP datagram (already LZ4-compressed if `flags & FLAG_COMPRESSED != 0`).
     Single { flags: u8, body: Bytes },
-    /// Exceeds MTU threshold; split per-peer with a fresh `msg_id` (plus optional Prefix UEP-FEC).
-    Fragmented { flags: u8, encoded: Bytes },
+    /// Pre-split fragments and optional GF(2⁸) Prefix UEP-FEC parity shards ready for per-peer AEAD.
+    Fragmented {
+        flags: u8,
+        frags: Vec<Bytes>,
+        parity_shards: Vec<Bytes>,
+    },
 }
 
-/// Compile-time Typestate boundary: only [`GuardedPacket<Encrypted>`] can be emitted as data
-/// or encrypted control frames onto the physical [`Transport`].
+/// Compile-time Typestate boundary: only [`SealedWireFrame`] (produced exclusively by
+/// [`GuardedPacket::seal_aad_to_wire`]) can be emitted as data or encrypted control frames.
 async fn transmit_encrypted<T: Transport>(
     transport: &T,
     peer_addr: &str,
-    encrypted: GuardedPacket<Encrypted>,
+    encrypted: SealedWireFrame,
 ) -> HermesResult<usize> {
-    let wire = encrypted.to_wire_bytes()?;
+    let wire = encrypted.into_bytes();
     let wire_len = wire.len();
     transport.send_packet(peer_addr, wire).await?;
     Ok(wire_len)
@@ -365,7 +372,13 @@ async fn run_wire_writer<T: Transport>(
     stats: Arc<HermesPortStats>,
 ) {
     loop {
+        // Prefer `ctrl_rx` first (`SignedHandshake` and saturated-backpressure keepalives) so a
+        // handshake reply always hits the wire ahead of an immediately following `SubscriptionSync`
+        // or data batch in `data_rx`, while keeping encrypted control/data frames strictly ordered
+        // inside `data_rx` under normal load.
         tokio::select! {
+            biased;
+
             maybe_ctrl = ctrl_rx.recv() => {
                 match maybe_ctrl {
                     Some(frame) => emit_wire_frame(transport.as_ref(), frame, &stats).await,
@@ -408,6 +421,7 @@ pub(super) struct PortDriver<T: Transport> {
     local_addr: String,
     config: HermesPortConfig,
     my_node_id: [u8; 32],
+    next_msg_id: u32,
     subscribed_tasks: HashSet<u32>,
     pending_dials: HashMap<String, PendingHandshake>,
     peers: HashMap<[u8; 32], PeerSession>,
@@ -466,6 +480,7 @@ impl<T: Transport> PortDriver<T> {
             local_addr,
             config,
             my_node_id,
+            next_msg_id: 1,
             subscribed_tasks,
             pending_dials: HashMap::new(),
             peers: HashMap::new(),
@@ -1346,7 +1361,6 @@ impl<T: Transport> PortDriver<T> {
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
             send_seq: 1,
-            msg_id_counter: 1,
             replay_filter: ReplayFilter::new(self.config.max_time_drift_ms),
             reassembler: ReassemblyBuffer::new(self.config.delivery_policy, 64),
             telemetry: PeerTelemetryTracker::new(),
@@ -2035,8 +2049,9 @@ impl<T: Transport> PortDriver<T> {
         self.sync_backlog();
     }
 
-    /// Encodes and optionally LZ4-compresses the payload ONCE before sealing per peer.
-    fn prepare_outbound(&self, req: &OutboundRequest) -> Option<PreparedPayload> {
+    /// Encodes, optionally LZ4-compresses, fragments, and computes GF(2⁸) Prefix UEP-FEC parity
+    /// ONCE before sealing per peer (saving `N×` fragmentation & RS CPU on N-peer broadcasts).
+    fn prepare_outbound(&mut self, req: &OutboundRequest) -> Option<PreparedPayload> {
         let encoded = match req.payload.encode() {
             Ok(b) => b,
             Err(err) => {
@@ -2076,9 +2091,31 @@ impl<T: Transport> PortDriver<T> {
             }
         }
 
+        let msg_id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1);
+        let max_frag = self.config.max_fragment_payload;
+        let frags = match split_payload_into_fragments(msg_id, &encoded, max_frag) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(%err, "failed fragmenting large SemanticPayload");
+                return None;
+            }
+        };
+        let parity_shards = match self.config.fec_config {
+            Some(cfg) => match generate_prefix_fec_shards(msg_id, &encoded, max_frag, cfg) {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(%err, "failed generating Prefix UEP-FEC parity shards");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+
         Some(PreparedPayload::Fragmented {
             flags: (req.flags & !FLAG_COMPRESSED) | FLAG_FRAGMENTED,
-            encoded,
+            frags,
+            parity_shards,
         })
     }
 
@@ -2120,32 +2157,14 @@ impl<T: Transport> PortDriver<T> {
         };
         let ts = now_ms();
         let my_node_id = self.my_node_id;
-        let max_frag = self.config.max_fragment_payload;
-        let fec_config = self.config.fec_config;
 
         let batch = match req.target {
             SendTarget::Peer(target_id) => self.peers.get_mut(&target_id).and_then(|peer| {
-                build_peer_wire_batch(
-                    my_node_id,
-                    max_frag,
-                    fec_config,
-                    peer,
-                    req.task_id,
-                    ts,
-                    &prepared,
-                )
+                build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
             }),
             SendTarget::Broadcast if self.peers.len() == 1 => {
                 self.peers.values_mut().next().and_then(|peer| {
-                    build_peer_wire_batch(
-                        my_node_id,
-                        max_frag,
-                        fec_config,
-                        peer,
-                        req.task_id,
-                        ts,
-                        &prepared,
-                    )
+                    build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
                 })
             }
             SendTarget::Broadcast => {
@@ -2156,15 +2175,9 @@ impl<T: Transport> PortDriver<T> {
                         skipped += 1;
                         continue;
                     }
-                    if let Some(peer_batch) = build_peer_wire_batch(
-                        my_node_id,
-                        max_frag,
-                        fec_config,
-                        peer,
-                        req.task_id,
-                        ts,
-                        &prepared,
-                    ) {
+                    if let Some(peer_batch) =
+                        build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
+                    {
                         match peer_batch {
                             WireBatch::Single(f) => frames.push(f),
                             WireBatch::Many(mut v) => frames.append(&mut v),
@@ -2253,8 +2266,6 @@ fn should_route_broadcast(
 
 fn build_peer_wire_batch(
     my_node_id: [u8; 32],
-    max_fragment_payload: usize,
-    fec_config: Option<FecConfig>,
     peer: &mut PeerSession,
     task_id: u32,
     ts: u64,
@@ -2267,8 +2278,8 @@ fn build_peer_wire_batch(
                 return None;
             };
             let header = PacketHeader::new(*flags, task_id, seq, ts, my_node_id);
-            let plain = GuardedPacket::new(header.to_bytes().to_vec(), body.clone());
-            match plain.encrypt(&peer.send_cipher, seq) {
+            match GuardedPacket::seal_aad_to_wire(&header.to_bytes(), body, &peer.send_cipher, seq)
+            {
                 Ok(encrypted) => Some(WireBatch::Single(WireFrame::EncryptedData {
                     peer_addr: peer.peer_addr.clone(),
                     packet: encrypted,
@@ -2282,41 +2293,26 @@ fn build_peer_wire_batch(
                 }
             }
         }
-        PreparedPayload::Fragmented { flags, encoded } => {
-            let msg_id = peer.msg_id_counter;
-            peer.msg_id_counter = peer.msg_id_counter.wrapping_add(1);
-            let frags = match split_payload_into_fragments(msg_id, encoded, max_fragment_payload) {
-                Ok(f) => f,
-                Err(err) => {
-                    warn!(%err, "failed fragmenting large SemanticPayload");
-                    return None;
-                }
-            };
-
-            let parity_shards = match fec_config {
-                Some(cfg) => {
-                    match generate_prefix_fec_shards(msg_id, encoded, max_fragment_payload, cfg) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            warn!(%err, "failed generating Prefix UEP-FEC parity shards");
-                            Vec::new()
-                        }
-                    }
-                }
-                None => Vec::new(),
-            };
-
+        PreparedPayload::Fragmented {
+            flags,
+            frags,
+            parity_shards,
+        } => {
             let mut frames = Vec::with_capacity(frags.len() + parity_shards.len());
             let last_idx = frags.len().saturating_sub(1);
 
-            for (idx, frag_chunk) in frags.into_iter().enumerate() {
+            for (idx, frag_chunk) in frags.iter().enumerate() {
                 let Some(seq) = peer.next_send_seq() else {
                     warn!(peer = %peer.peer_addr, "AEAD sequence space exhausted during fragmentation");
                     return None;
                 };
                 let header = PacketHeader::new(*flags, task_id, seq, ts, my_node_id);
-                let plain = GuardedPacket::new(header.to_bytes().to_vec(), frag_chunk);
-                match plain.encrypt(&peer.send_cipher, seq) {
+                match GuardedPacket::seal_aad_to_wire(
+                    &header.to_bytes(),
+                    frag_chunk,
+                    &peer.send_cipher,
+                    seq,
+                ) {
                     Ok(encrypted) => frames.push(WireFrame::EncryptedData {
                         peer_addr: peer.peer_addr.clone(),
                         packet: encrypted,
@@ -2338,8 +2334,12 @@ fn build_peer_wire_batch(
                     return None;
                 };
                 let header = PacketHeader::new(parity_flags, task_id, seq, ts, my_node_id);
-                let plain = GuardedPacket::new(header.to_bytes().to_vec(), parity_chunk);
-                match plain.encrypt(&peer.send_cipher, seq) {
+                match GuardedPacket::seal_aad_to_wire(
+                    &header.to_bytes(),
+                    parity_chunk,
+                    &peer.send_cipher,
+                    seq,
+                ) {
                     Ok(encrypted) => frames.push(WireFrame::EncryptedData {
                         peer_addr: peer.peer_addr.clone(),
                         packet: encrypted,

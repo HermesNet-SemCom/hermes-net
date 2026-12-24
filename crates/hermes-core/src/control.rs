@@ -31,6 +31,7 @@ pub const MAX_ENDPOINT_CANDIDATE_LEN: usize = 96;
 /// Wire subtype discriminant for encrypted [`ControlFrame`] messages.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum ControlSubType {
     /// Subscribed semantic task-ID synchronization (`0x01`).

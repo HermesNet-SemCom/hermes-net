@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 /// Outbound queue scheduling policy for [`crate::HermesPort`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum OutboundQueuePolicy {
     /// Strict FIFO delivery for all messages (default; 100% compatible with `v0.1`/`v0.2`).

@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-matrix:
+    name: Rust Tests (${{ matrix.os }}, ${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: default
+            features: ""
+          - os: ubuntu-latest
+            label: all-features (quic+serde)
+            features: "--features hermes-net-transport/quic,hermes-net-core/serde,serde"
+          - os: macos-14
+            label: default
+            features: ""
+          - os: macos-14
+            label: all-features (quic+serde)
+            features: "--features hermes-net-transport/quic,hermes-net-core/serde,serde"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy lint gate
+        run: cargo clippy --workspace --exclude hermes-py ${{ matrix.features }} --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --exclude hermes-py ${{ matrix.features }}
+
+  docs-and-msrv:
+    name: Rustdoc, Packaging & MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Rustdoc gate (default + all-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+        run: |
+          cargo doc --workspace --exclude hermes-py --no-deps
+          cargo doc -p hermes-net-guard --all-features --no-deps
+          cargo doc -p hermes-net-transport --all-features --no-deps
+          cargo doc -p hermes-net-core --all-features --no-deps
+          cargo doc -p hermes-net --all-features --no-deps
+
+      - name: Supply-chain & license audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+      - name: SemVer compatibility check (pull requests)
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: hermes-net-guard hermes-net-transport hermes-net-core hermes-net
+
+      - name: Audit crates.io packaged file lists
+        run: |
+          for pkg in hermes-net-guard hermes-net-transport hermes-net-core hermes-net; do
+            echo "=== $pkg ==="
+            cargo package --list -p "$pkg"
+          done
+
+      - name: Install MSRV Rust 1.88.0 toolchain
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Verify MSRV compilation (default + all-features)
+        run: |
+          cargo check --workspace --exclude hermes-py --all-targets
+          cargo check -p hermes-net --all-features --all-targets
+
+  python-conformance:
+    name: Python Bindings & Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check hermes-py
+        run: cargo clippy -p hermes-py --features extension-module -- -D warnings
+
+      - name: Build & install hermes-py with maturin
+        run: |
+          python3 -m pip install --upgrade pip maturin numpy
+          maturin develop --release --manifest-path crates/hermes-py/Cargo.toml
+
+      - name: Run Python conformance & E2E smoke tests
+        run: |
+          python3 examples/python_v100_conformance_demo.py
+          python3 examples/python_v090_deadline_progressive_demo.py

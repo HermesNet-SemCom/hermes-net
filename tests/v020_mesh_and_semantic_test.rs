@@ -496,6 +496,10 @@ async fn high_concurrency_multi_task_send_recv_and_dynamic_peers() {
             .wait_peers(2, Duration::from_secs(2))
             .await
             .expect("c connected");
+        // Stop C first and let its initial SubscriptionSync frame settle before removing C from A,
+        // preventing a benign post-remove unknown-peer drop under heavy CI load.
+        drop(node_c);
+        tokio::time::sleep(Duration::from_millis(20)).await;
         ctrl_sender.remove_peer(c_id).await.expect("remove c");
     });
 

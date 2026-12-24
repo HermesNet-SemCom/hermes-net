@@ -236,6 +236,7 @@ impl DiscoveryBeacon {
 
 /// Snapshot of a cryptographically verified peer discovered on the LAN.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct DiscoveredPeer {
     /// Peer's authenticated 32-byte Ed25519 Node ID.
@@ -254,6 +255,7 @@ pub struct DiscoveredPeer {
 
 /// Cumulative runtime telemetry for [`LanDiscovery`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct LanDiscoveryStats {
     /// Total signed beacons transmitted across all configured announce targets.

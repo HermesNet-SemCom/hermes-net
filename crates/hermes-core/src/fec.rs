@@ -43,6 +43,7 @@ pub const MAX_RS_SHARDS: usize = 255;
 
 /// Configuration for ISFR-inspired Prefix Unequal Error Protection (UEP-FEC).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FecConfig {
     /// Fraction of leading fragments protected by Reed-Solomon parity (`0.0..=1.0`, default `0.5`).
     pub protected_prefix_ratio: f32,

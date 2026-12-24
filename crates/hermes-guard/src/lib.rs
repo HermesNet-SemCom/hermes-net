@@ -52,8 +52,8 @@ pub mod identity;
 pub mod replay;
 
 pub use cipher::{
-    cipher_from_key, make_nonce, Encrypted, GuardedPacket, Plain, MIN_ENCRYPTED_WIRE_LEN,
-    NONCE_LEN, TAG_LEN, WIRE_HEADER_LEN,
+    cipher_from_key, make_nonce, Encrypted, GuardedPacket, Plain, SealedWireFrame,
+    MIN_ENCRYPTED_WIRE_LEN, NONCE_LEN, TAG_LEN, WIRE_HEADER_LEN,
 };
 pub use error::{GuardError, GuardResult};
 pub use handshake::{

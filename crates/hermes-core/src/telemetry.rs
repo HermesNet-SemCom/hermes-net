@@ -92,6 +92,7 @@ impl TelemetryFrame {
 
 /// Real-time per-peer network telemetry snapshot exported upward from [`crate::HermesPort`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct LinkMetrics {
     /// Authenticated 32-byte Ed25519 Node ID of the peer.
@@ -132,6 +133,7 @@ impl LinkMetrics {
 
 /// Recommended tensor quantization tier computed by [`LinkAdvice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum RecommendedQuantize {
     /// Full-precision 32-bit floating point (healthy low-loss link).
@@ -159,6 +161,7 @@ impl RecommendedQuantize {
 /// local outbound scheduler backlog (`Q_k`) with RTT/jitter and peer-reported packet loss lets
 /// semantic encoders downshift representation cost *before* queue buildup causes delay blow-up.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QueueAwareAbrConfig {
     /// Loss rate fraction triggering moderate compression (`FP16`, default `0.02`).
     pub moderate_loss: f32,
@@ -198,6 +201,7 @@ impl Default for QueueAwareAbrConfig {
 
 /// Actionable cross-layer Semantic Adaptive Bitrate (ABR) recommendation for upper neural encoders.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct LinkAdvice {
     /// Authenticated 32-byte Ed25519 Node ID of the peer this recommendation targets.

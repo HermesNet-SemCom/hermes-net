@@ -2,6 +2,7 @@
 name = "hermes-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,6 +12,9 @@ description = "Standalone zero-overhead operations CLI for Hermes-Net (relay dae
 [[bin]]
 name = "hermes-cli"
 path = "src/main.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 bytes.workspace = true

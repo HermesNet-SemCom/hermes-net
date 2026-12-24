@@ -543,7 +543,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermes-cli"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "hermes-net",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-net"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -561,12 +561,13 @@ dependencies = [
  "hermes-net-guard",
  "hermes-net-transport",
  "rand 0.8.8",
+ "serde",
  "tokio",
 ]
 
 [[package]]
 name = "hermes-net-core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -575,6 +576,7 @@ dependencies = [
  "hermes-net-transport",
  "lz4_flex",
  "rand 0.8.8",
+ "serde",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -582,13 +584,14 @@ dependencies = [
 
 [[package]]
 name = "hermes-net-guard"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
  "ed25519-dalek",
  "hkdf",
  "rand 0.8.8",
+ "serde",
  "sha2",
  "thiserror 1.0.69",
  "x25519-dalek",
@@ -597,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-net-transport"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -607,6 +610,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "rustls",
+ "serde",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
@@ -615,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-py"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "hermes-net-core",

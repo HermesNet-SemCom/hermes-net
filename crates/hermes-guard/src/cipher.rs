@@ -72,7 +72,68 @@ pub struct GuardedPacket<State> {
     _marker: PhantomData<State>,
 }
 
+/// Opaque compile-time Typestate wrapper around a finalized Section 3.1 encrypted wire datagram
+/// (`header (56B) || nonce (12B) || tag (16B) || ciphertext`).
+///
+/// Can only be constructed by [`GuardedPacket::seal_aad_to_wire`], guaranteeing that plaintext
+/// bytes can never enter a transport transmit boundary while requiring only **one** heap
+/// allocation and zero intermediate copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedWireFrame(Bytes);
+
+impl SealedWireFrame {
+    /// Consumes the frame and returns its finalized wire [`Bytes`].
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    /// Borrows the finalized wire bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns the total wire length in bytes (`>= 84`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if empty (always `false` for valid frames).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl GuardedPacket<Plain> {
+    /// Zero-intermediate-allocation AEAD seal directly from a stack-allocated 56-byte AAD header
+    /// and payload slice into a Typestate-guaranteed [`SealedWireFrame`].
+    pub fn seal_aad_to_wire(
+        header_aad: &[u8; WIRE_HEADER_LEN],
+        plaintext_body: &[u8],
+        cipher: &ChaCha20Poly1305,
+        nonce_u64: u64,
+    ) -> GuardResult<SealedWireFrame> {
+        let nonce_bytes = make_nonce(nonce_u64);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let total = MIN_ENCRYPTED_WIRE_LEN + plaintext_body.len();
+        let mut wire = BytesMut::with_capacity(total);
+        wire.put_slice(header_aad);
+        wire.put_slice(&nonce_bytes);
+        wire.put_slice(&[0u8; TAG_LEN]);
+        wire.put_slice(plaintext_body);
+
+        let tag_raw = cipher
+            .encrypt_in_place_detached(nonce, header_aad, &mut wire[MIN_ENCRYPTED_WIRE_LEN..])
+            .map_err(|e| GuardError::CryptoError(e.to_string()))?;
+        wire[WIRE_HEADER_LEN + NONCE_LEN..MIN_ENCRYPTED_WIRE_LEN].copy_from_slice(&tag_raw);
+
+        Ok(SealedWireFrame(wire.freeze()))
+    }
+
     /// Wraps a plaintext header (AAD) and serialized payload into a `Plain` guarded packet.
     pub fn new(header_bytes: Vec<u8>, plaintext_payload: Bytes) -> Self {
         Self {
@@ -151,6 +212,41 @@ impl GuardedPacket<Plain> {
 }
 
 impl GuardedPacket<Encrypted> {
+    /// Single-allocation fast-path AEAD verification and decryption directly from a raw Section 3.1
+    /// wire buffer (`header (56B) || nonce (12B) || tag (16B) || ciphertext`), avoiding allocating
+    /// a separate header `Vec<u8>`.
+    pub fn decrypt_from_wire(
+        wire: &[u8],
+        cipher: &ChaCha20Poly1305,
+        nonce_u64: u64,
+    ) -> GuardResult<Bytes> {
+        if wire.len() < MIN_ENCRYPTED_WIRE_LEN {
+            return Err(GuardError::InvalidFrame(format!(
+                "wire packet too short: expected >= {MIN_ENCRYPTED_WIRE_LEN} bytes, got {}",
+                wire.len()
+            )));
+        }
+        let expected_nonce = make_nonce(nonce_u64);
+        let wire_nonce = &wire[WIRE_HEADER_LEN..WIRE_HEADER_LEN + NONCE_LEN];
+        if wire_nonce != expected_nonce {
+            return Err(GuardError::CryptoError(
+                "nonce mismatch against header sequence_id".to_string(),
+            ));
+        }
+
+        let header_aad = &wire[0..WIRE_HEADER_LEN];
+        let nonce = Nonce::from_slice(wire_nonce);
+        let tag = Tag::from_slice(
+            &wire[WIRE_HEADER_LEN + NONCE_LEN..WIRE_HEADER_LEN + NONCE_LEN + TAG_LEN],
+        );
+
+        let mut plaintext = wire[MIN_ENCRYPTED_WIRE_LEN..].to_vec();
+        cipher
+            .decrypt_in_place_detached(nonce, header_aad, &mut plaintext, tag)
+            .map_err(|e| GuardError::CryptoError(e.to_string()))?;
+        Ok(Bytes::from(plaintext))
+    }
+
     /// Authenticates and decrypts the ciphertext + detached Poly1305 tag in-place using
     /// `header_bytes` as AAD, transitioning the typestate from [`Encrypted`] to [`Plain`].
     pub fn decrypt(
