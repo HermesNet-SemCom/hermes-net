@@ -29,7 +29,7 @@ bytes.workspace = true
 ed25519-dalek.workspace = true
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rand.workspace = true
-rcgen = { version = "0.13", optional = true }
+rcgen = { version = "0.14", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { workspace = true, optional = true }
 socket2.workspace = true
