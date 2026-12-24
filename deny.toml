@@ -5,7 +5,12 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 SIMD backend bug in curve25519-dalek 4.1.x; Hermes-Net builds with the default constant-time backend without AVX-512. Tracked for ed25519-dalek/x25519-dalek 3.x migration." },
+    { id = "RUSTSEC-2025-0020", reason = "hermes-py (publish = false) does not call PyString::from_object; tracked for PyO3 0.29+ upgrade." },
+    { id = "RUSTSEC-2026-0013", reason = "hermes-py (publish = false) exposes only final #[pyclass] types (no subclassing); tracked for PyO3 0.29+ upgrade." },
+    { id = "RUSTSEC-2026-0177", reason = "hermes-py (publish = false) does not call PyCFunction::new_closure; tracked for PyO3 0.29+ upgrade." },
+]
 
 [licenses]
 version = 2
@@ -19,7 +24,6 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    "CDLA-Permissive-2.0",
 ]
 
 [bans]

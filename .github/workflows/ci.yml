@@ -27,13 +27,13 @@ jobs:
             features: ""
           - os: ubuntu-latest
             label: all-features (quic+serde)
-            features: "--features hermes-net-transport/quic,hermes-net-core/serde,serde"
-          - os: macos-14
+            features: "--features quic,serde"
+          - os: macos-latest
             label: default
             features: ""
-          - os: macos-14
+          - os: macos-latest
             label: all-features (quic+serde)
-            features: "--features hermes-net-transport/quic,hermes-net-core/serde,serde"
+            features: "--features quic,serde"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -109,7 +109,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 

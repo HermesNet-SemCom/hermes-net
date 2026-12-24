@@ -56,6 +56,12 @@ const SUBSCRIPTION_SYNC_BURST_RETRIES: u8 = 2;
 const SUBSCRIPTION_SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 /// Upper cap for exponential backoff between unanswered `FLAG_HANDSHAKE` dial retries.
 const HANDSHAKE_RETRY_MAX_INTERVAL: Duration = Duration::from_millis(500);
+/// Hitless key-rotation receive grace window (WireGuard-style): allows in-flight packets encrypted
+/// under the immediately preceding epoch(s) to decrypt cleanly while outbound traffic switches to
+/// the new forward-secret key immediately. Expired entries are actively dropped to preserve PFS.
+const KEY_ROTATION_GRACE_WINDOW: Duration = Duration::from_secs(5);
+/// Maximum number of preceding receive epochs retained during simultaneous crossing re-handshakes.
+const MAX_PREVIOUS_RECV_EPOCHS: usize = 2;
 
 struct TaskAbortGuard(JoinHandle<()>);
 
@@ -84,6 +90,12 @@ enum WireBatch {
     Many(Vec<WireFrame>),
 }
 
+struct PreviousRecvEpoch {
+    recv_cipher: ChaCha20Poly1305,
+    replay_filter: ReplayFilter,
+    expires_at: Instant,
+}
+
 struct PeerSession {
     peer_addr: String,
     peer_node_id: [u8; 32],
@@ -110,6 +122,8 @@ struct PeerSession {
     cached_reply_handshake: Bytes,
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
+    /// Short-lived receive-only fallback epochs kept during hitless PFS rotation / codebook updates.
+    previous_recvs: Vec<PreviousRecvEpoch>,
     send_seq: u64,
     replay_filter: ReplayFilter,
     reassembler: ReassemblyBuffer,
@@ -624,6 +638,7 @@ impl<T: Transport> PortDriver<T> {
                 .peers
                 .values()
                 .any(|p| p.pending_sub_sync_retries > 0);
+            let has_previous_recvs = self.peers.values().any(|p| !p.previous_recvs.is_empty());
 
             // Fair (non-biased) select ensures a sustained inbound UDP flood cannot starve
             // outbound commands, writer backpressure relief, reassembly timers, telemetry, or liveness.
@@ -660,7 +675,7 @@ impl<T: Transport> PortDriver<T> {
                     self.retry_pending_dials();
                 }
 
-                _ = reassembly_tick.tick(), if has_inflight_fragments || has_pending_outbound => {
+                _ = reassembly_tick.tick(), if has_inflight_fragments || has_pending_outbound || has_previous_recvs => {
                     if has_inflight_fragments {
                         self.flush_expired_fragments();
                     }
@@ -671,6 +686,12 @@ impl<T: Transport> PortDriver<T> {
                                 .packets_dropped_expired
                                 .fetch_add(expired, Ordering::Relaxed);
                             self.sync_backlog();
+                        }
+                    }
+                    if has_previous_recvs {
+                        let now_inst = Instant::now();
+                        for peer in self.peers.values_mut() {
+                            peer.previous_recvs.retain(|e| e.expires_at > now_inst);
                         }
                     }
                 }
@@ -1298,18 +1319,9 @@ impl<T: Transport> PortDriver<T> {
             });
         }
 
-        let prev_state = self.peers.get(&header.source_node).map(|p| {
-            (
-                p.peer_addr.clone(),
-                p.relay_fallback_addr.clone(),
-                p.direct_candidates.clone(),
-                p.subscribed_tasks.clone(),
-                p.handshake_task_id,
-                p.semantic_profile,
-                p.alignment,
-            )
-        });
-        let was_rehandshake = prev_state.is_some();
+        let established_instant = Instant::now();
+        let prev_session = self.peers.remove(&header.source_node);
+        let was_rehandshake = prev_session.is_some();
         let (
             prev_addr_migrated,
             prev_relay_fallback,
@@ -1317,16 +1329,34 @@ impl<T: Transport> PortDriver<T> {
             prev_subscribed,
             prev_handshake_task_id,
             prev_profile_changed,
-        ) = match prev_state {
-            Some((prev_addr, prev_fb, prev_cands, subs, htid, prev_prof, prev_align)) => (
-                (!src_addr.is_empty() && prev_addr != src_addr).then_some(prev_addr),
-                prev_fb,
-                prev_cands,
-                subs,
-                Some(htid),
-                prev_prof != signed_msg.semantic_profile || prev_align != alignment,
-            ),
-            None => (None, None, Vec::new(), None, None, false),
+            previous_recvs,
+        ) = match prev_session {
+            Some(prev) => {
+                let mut recvs = Vec::with_capacity(MAX_PREVIOUS_RECV_EPOCHS);
+                recvs.push(PreviousRecvEpoch {
+                    recv_cipher: prev.recv_cipher,
+                    replay_filter: prev.replay_filter,
+                    expires_at: established_instant + KEY_ROTATION_GRACE_WINDOW,
+                });
+                for older in prev.previous_recvs {
+                    if older.expires_at > established_instant
+                        && recvs.len() < MAX_PREVIOUS_RECV_EPOCHS
+                    {
+                        recvs.push(older);
+                    }
+                }
+                (
+                    (!src_addr.is_empty() && prev.peer_addr != src_addr).then_some(prev.peer_addr),
+                    prev.relay_fallback_addr,
+                    prev.direct_candidates,
+                    prev.subscribed_tasks,
+                    Some(prev.handshake_task_id),
+                    prev.semantic_profile != signed_msg.semantic_profile
+                        || prev.alignment != alignment,
+                    recvs,
+                )
+            }
+            None => (None, None, Vec::new(), None, None, false, Vec::new()),
         };
         let relay_fallback_addr = if src_addr.starts_with("relay://") {
             Some(src_addr.to_string())
@@ -1339,7 +1369,6 @@ impl<T: Transport> PortDriver<T> {
             prev_handshake_task_id.unwrap_or(header.task_id)
         };
 
-        let established_instant = Instant::now();
         let session = PeerSession {
             peer_addr: src_addr.to_string(),
             peer_node_id: header.source_node,
@@ -1360,6 +1389,7 @@ impl<T: Transport> PortDriver<T> {
             cached_reply_handshake: reply_frame,
             send_cipher: cipher_from_key(&keys.send_key),
             recv_cipher: cipher_from_key(&keys.recv_key),
+            previous_recvs,
             send_seq: 1,
             replay_filter: ReplayFilter::new(self.config.max_time_drift_ms),
             reassembler: ReassemblyBuffer::new(self.config.delivery_policy, 64),
@@ -1428,40 +1458,81 @@ impl<T: Transport> PortDriver<T> {
 
         let wire_len = raw.len() as u64;
         let now = now_ms();
-        let (verified_header, body) = match SemanticPacket::open_body_from_wire(
+        if !peer.previous_recvs.is_empty() {
+            let now_inst = Instant::now();
+            peer.previous_recvs.retain(|e| e.expires_at > now_inst);
+        }
+        let raw_fallback = (!peer.previous_recvs.is_empty()).then(|| raw.clone());
+        let (verified_header, body, from_current_epoch) = match SemanticPacket::open_body_from_wire(
             raw,
             &peer.recv_cipher,
             &mut peer.replay_filter,
             now,
         ) {
-            Ok(opened) => opened,
-            Err(HermesError::Guard(
-                GuardError::ReplayDetected { .. } | GuardError::TimeDriftExceeded { .. },
-            )) => {
-                self.stats
-                    .packets_dropped_replay
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(
-                    src_addr,
-                    seq = header.sequence_id,
-                    "silently dropped replayed/drifted packet"
-                );
-                return;
-            }
-            Err(err) => {
-                self.stats
-                    .packets_dropped_crypto
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(src_addr, %err, "silently dropped tampered/unauthenticated packet");
-                return;
+            Ok((vh, b)) => (vh, b, true),
+            Err(primary_err) => {
+                let mut recovered = None;
+                if let Some(raw_copy) = raw_fallback {
+                    if matches!(
+                        primary_err,
+                        HermesError::Guard(
+                            GuardError::CryptoError(_) | GuardError::ReplayDetected { .. }
+                        )
+                    ) {
+                        for prev in &mut peer.previous_recvs {
+                            if let Ok((vh, b)) = SemanticPacket::open_body_from_wire(
+                                raw_copy.clone(),
+                                &prev.recv_cipher,
+                                &mut prev.replay_filter,
+                                now,
+                            ) {
+                                recovered = Some((vh, b));
+                                break;
+                            }
+                        }
+                    }
+                }
+                match recovered {
+                    Some((vh, b)) => (vh, b, false),
+                    None => {
+                        if matches!(
+                            primary_err,
+                            HermesError::Guard(
+                                GuardError::ReplayDetected { .. }
+                                    | GuardError::TimeDriftExceeded { .. }
+                            )
+                        ) {
+                            self.stats
+                                .packets_dropped_replay
+                                .fetch_add(1, Ordering::Relaxed);
+                            debug!(
+                                src_addr,
+                                seq = header.sequence_id,
+                                "silently dropped replayed/drifted packet"
+                            );
+                        } else {
+                            self.stats
+                                .packets_dropped_crypto
+                                .fetch_add(1, Ordering::Relaxed);
+                            debug!(
+                                src_addr,
+                                %primary_err,
+                                "silently dropped tampered/unauthenticated packet"
+                            );
+                        }
+                        return;
+                    }
+                }
             }
         };
 
         // Refresh peer liveness atomically, observe authenticated sequence, and seamlessly
         // migrate `peer_addr` if the authenticated peer roamed to a new IP:port / direct path.
         peer.last_seen_ms.store(now, Ordering::Relaxed);
-        peer.telemetry
-            .record_inbound_seq(verified_header.sequence_id);
+        if from_current_epoch {
+            peer.telemetry
+                .record_inbound_seq(verified_header.sequence_id);
+        }
         // Never let a late in-flight relayed packet downgrade an already-upgraded direct P2P path;
         // direct-to-relay fallback is governed strictly by `direct_fallback_timeout`.
         let is_relay_downgrade =

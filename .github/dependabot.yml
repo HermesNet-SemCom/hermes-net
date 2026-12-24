@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      pyo3-ecosystem:
+        patterns:
+          - "pyo3*"
+          - "numpy"
 
   - package-ecosystem: "github-actions"
     directory: "/"
