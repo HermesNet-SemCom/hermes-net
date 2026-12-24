@@ -124,10 +124,11 @@ jobs:
       - name: Clippy check hermes-py
         run: cargo clippy -p hermes-py --features extension-module -- -D warnings
 
-      - name: Build & install hermes-py with maturin
+      - name: Build & install hermes-py wheel with maturin
         run: |
           python3 -m pip install --upgrade pip maturin numpy
-          maturin develop --release --manifest-path crates/hermes-py/Cargo.toml
+          maturin build --release --manifest-path crates/hermes-py/Cargo.toml --out dist -i python3
+          python3 -m pip install --force-reinstall dist/*.whl
 
       - name: Run Python conformance & E2E smoke tests
         run: |

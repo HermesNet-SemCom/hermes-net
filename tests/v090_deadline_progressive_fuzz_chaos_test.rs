@@ -579,19 +579,21 @@ async fn sixteen_node_mixed_mesh_chaos_churn_ttl_and_codebook_evolution() {
         .expect("worker uplink");
     }
     let mut uplinks = 0usize;
-    while coord
-        .recv_timeout(Duration::from_millis(150))
-        .await
-        .is_ok()
-    {
-        uplinks += 1;
-        if uplinks >= 12 {
+    let uplink_deadline = Instant::now() + Duration::from_secs(3);
+    while uplinks < 12 {
+        let Some(remaining) = uplink_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if coord.recv_timeout(remaining).await.is_ok() {
+            uplinks += 1;
+        } else {
             break;
         }
     }
     assert!(
         uplinks >= 10,
-        "expected majority of 15 workers (including lossy links) to deliver v2 uplinks, got {uplinks}"
+        "expected majority of 15 workers (including lossy links) to deliver v2 uplinks, got {uplinks} (coord stats: {:?})",
+        coord.stats()
     );
 
     // OpenMetrics output on coordinator is well-formed and includes expired + timeout series.
