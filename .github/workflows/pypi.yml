@@ -50,7 +50,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
 
       - name: Upload Linux wheel artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-${{ matrix.target }}
           path: crates/hermes-py/dist/*.whl
@@ -87,7 +87,7 @@ jobs:
           python3 -c "import hermes_net; print('hermes_net loaded:', hermes_net.__all__)"
 
       - name: Upload macOS wheel artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.target }}
           path: crates/hermes-py/dist/*.whl
@@ -107,7 +107,7 @@ jobs:
           args: --out dist
 
       - name: Upload sdist artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-sdist
           path: crates/hermes-py/dist/*.tar.gz
