@@ -9,7 +9,9 @@ use hermes_net::core::{
     RecommendedQuantize, SemanticGate, SemanticGateConfig, SemanticPayload, SendOptions,
     DTYPE_FP16_PREFIX, DTYPE_FP32, DTYPE_FP32_PREFIX, FLAG_FEC_PARITY, FLAG_TELEMETRY,
 };
-use hermes_net::transport::{LossyConfig, LossyTransport, Transport, TransportResult, UdpTransport};
+use hermes_net::transport::{
+    ChannelSimConfig, ChannelSimTransport, Transport, TransportResult, UdpTransport,
+};
 
 /// Fault-injecting transport that drops specific outbound `FLAG_FRAGMENTED` packet indices
 /// (e.g., fragments `0`, `1`, and the final tail) while letting all other frames & FEC parity pass.
@@ -213,30 +215,30 @@ async fn freshness_latest_per_task_supersedes_stale_updates_while_preserving_cri
 
 #[tokio::test]
 async fn encrypted_telemetry_measures_rtt_and_loss_and_emits_link_advice() {
-    let rx_lossy = LossyTransport::new(
+    let rx_sim = ChannelSimTransport::new(
         UdpTransport::bind("127.0.0.1:0").await.expect("bind rx"),
-        LossyConfig {
-            drop_rate: 0.0,
-            delay: Duration::from_millis(20),
+        ChannelSimConfig {
+            base_delay: Duration::from_millis(20),
+            ..ChannelSimConfig::lossless(0x0300_0001)
         },
     );
     let receiver = HermesPort::spawn(
-        rx_lossy,
+        rx_sim,
         HermesPortConfig::new(803).with_telemetry_interval(Some(Duration::from_millis(40))),
     )
     .expect("spawn rx");
     let rx_addr = receiver.local_addr().to_string();
 
-    // 18% loss + 20ms one-way delay (40ms RTT) on outbound A -> B link.
-    let tx_lossy = LossyTransport::new(
+    // Deterministic 22% loss + 20ms one-way delay (40ms RTT) on outbound A -> B link.
+    let tx_sim = ChannelSimTransport::new(
         UdpTransport::bind("127.0.0.1:0").await.expect("bind tx"),
-        LossyConfig {
-            drop_rate: 0.18,
-            delay: Duration::from_millis(20),
+        ChannelSimConfig {
+            base_delay: Duration::from_millis(20),
+            ..ChannelSimConfig::memoryless(0x0300_0002, 0.22)
         },
     );
     let sender = HermesPort::spawn(
-        tx_lossy,
+        tx_sim,
         HermesPortConfig::new(803)
             .with_peer_addr(rx_addr)
             .with_telemetry_interval(Some(Duration::from_millis(40))),
@@ -247,13 +249,23 @@ async fn encrypted_telemetry_measures_rtt_and_loss_and_emits_link_advice() {
     receiver.wait_ready(Duration::from_secs(3)).await.expect("rx ready");
 
     // Generate data traffic so receiver observes realistic sequence loss on A -> B.
-    for i in 0..45u32 {
+    for i in 0..50u32 {
         sender.send_tokens(vec![i]).await.expect("send");
         tokio::time::sleep(Duration::from_millis(6)).await;
     }
 
-    // Wait briefly for telemetry echo round-trips to settle.
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    // Poll until telemetry echo round-trips converge (immune to slow CI scheduler jitter).
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let metrics = sender.link_metrics();
+        if metrics.len() == 1 && metrics[0].samples >= 2 && metrics[0].loss_rate > 0.02 {
+            break;
+        }
+        if std::time::Instant::now() >= settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let metrics = sender.link_metrics();
     assert_eq!(metrics.len(), 1);
