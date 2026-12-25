@@ -29,9 +29,6 @@ jobs:
             label: all-features (quic+serde)
             features: "--features quic,serde"
           - os: macos-latest
-            label: default
-            features: ""
-          - os: macos-latest
             label: all-features (quic+serde)
             features: "--features quic,serde"
     steps:
