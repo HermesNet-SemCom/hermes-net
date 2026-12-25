@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -29,9 +31,6 @@ jobs:
           - os: ubuntu-latest
             label: all-features (quic+serde)
             features: "--features quic,serde"
-          - os: macos-latest
-            label: all-features (quic+serde)
-            features: "--features quic,serde"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -49,6 +48,28 @@ jobs:
 
       - name: Run workspace test suite
         run: cargo test --workspace --exclude hermes-py ${{ matrix.features }}
+
+  rust-macos:
+    name: Rust Tests (macos-latest, all-features (quic+serde))
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy lint gate
+        run: cargo clippy --workspace --exclude hermes-py --features quic,serde --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --exclude hermes-py --features quic,serde
 
   docs-and-msrv:
     name: Rustdoc, Packaging & MSRV (1.88)
