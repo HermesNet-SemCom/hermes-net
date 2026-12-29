@@ -1026,6 +1026,11 @@ impl ExogenousState {
     }
 
     fn eval_slot(&mut self, mode: ExogenousChannelMode, slot_idx: u64) -> bool {
+        /// Upper bound on synchronous per-call Markov slot catch-up steps before deterministically
+        /// jumping straight to a stationary burn-in at `(erasure_seed, slot_idx)` (prevents long-idle
+        /// async executor stalls while keeping `(seed, slot_idx)` 100% reproducible).
+        const MAX_MARKOV_SLOT_CATCHUP: u64 = 250_000;
+
         match mode {
             ExogenousChannelMode::IidPacketV2 { drop_rate } => {
                 stateless_unit_f64(self.erasure_seed, slot_idx) < drop_rate
@@ -1036,14 +1041,33 @@ impl ExogenousState {
             ExogenousChannelMode::MarkovV1 { loss_model, .. } => {
                 match self.markov_cursor_slot {
                     None => {
-                        for _ in 0..=slot_idx {
-                            self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                        if slot_idx <= MAX_MARKOV_SLOT_CATCHUP {
+                            for _ in 0..=slot_idx {
+                                self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                            }
+                        } else {
+                            let jump_seed =
+                                derive_channel_seed(self.erasure_seed, "markov_jump", slot_idx);
+                            self.markov_kernel = MarkovKernel::new(jump_seed);
+                            for _ in 0..64 {
+                                self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                            }
                         }
                         self.markov_cursor_slot = Some(slot_idx);
                     }
                     Some(cur) if slot_idx > cur => {
-                        for _ in cur..slot_idx {
-                            self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                        let delta = slot_idx - cur;
+                        if delta <= MAX_MARKOV_SLOT_CATCHUP {
+                            for _ in 0..delta {
+                                self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                            }
+                        } else {
+                            let jump_seed =
+                                derive_channel_seed(self.erasure_seed, "markov_jump", slot_idx);
+                            self.markov_kernel = MarkovKernel::new(jump_seed);
+                            for _ in 0..64 {
+                                self.markov_current_dropped = self.markov_kernel.step(loss_model);
+                            }
                         }
                         self.markov_cursor_slot = Some(slot_idx);
                     }

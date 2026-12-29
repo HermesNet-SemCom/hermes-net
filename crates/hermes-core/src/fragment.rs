@@ -140,6 +140,11 @@ impl FragmentHeader {
         }
 
         let chunk = body.slice(FRAGMENT_HEADER_LEN..);
+        if (frag_idx == 0 && frag_offset != 0) || (frag_idx > 0 && frag_offset == 0) {
+            return Err(HermesError::MalformedPacket(format!(
+                "invalid fragment offset {frag_offset} for frag_idx={frag_idx}"
+            )));
+        }
         let end_offset = (frag_offset as usize)
             .checked_add(chunk.len())
             .ok_or_else(|| HermesError::MalformedPacket("fragment offset overflow".to_string()))?;

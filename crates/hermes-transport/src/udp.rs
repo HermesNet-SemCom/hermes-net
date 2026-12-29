@@ -16,12 +16,25 @@ use crate::traits::Transport;
 /// Maximum UDP payload size (65,507 bytes for IPv4 UDP).
 pub const MAX_UDP_DATAGRAM_LEN: usize = 65_507;
 
+struct RecvScratch {
+    buf: Vec<u8>,
+    last_src: Option<(SocketAddr, String)>,
+}
+
 /// High-performance asynchronous UDP transport backed by [`tokio::net::UdpSocket`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UdpTransport {
     socket: Arc<UdpSocket>,
     local_addr: String,
-    recv_buf: Arc<tokio::sync::Mutex<Vec<u8>>>,
+    recv_scratch: Arc<tokio::sync::Mutex<RecvScratch>>,
+}
+
+impl std::fmt::Debug for UdpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpTransport")
+            .field("local_addr", &self.local_addr)
+            .finish()
+    }
 }
 
 impl UdpTransport {
@@ -37,7 +50,10 @@ impl UdpTransport {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: Arc::new(tokio::sync::Mutex::new(vec![0u8; MAX_UDP_DATAGRAM_LEN])),
+            recv_scratch: Arc::new(tokio::sync::Mutex::new(RecvScratch {
+                buf: vec![0u8; MAX_UDP_DATAGRAM_LEN],
+                last_src: None,
+            })),
         })
     }
 
@@ -101,7 +117,10 @@ impl UdpTransport {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: Arc::new(tokio::sync::Mutex::new(vec![0u8; MAX_UDP_DATAGRAM_LEN])),
+            recv_scratch: Arc::new(tokio::sync::Mutex::new(RecvScratch {
+                buf: vec![0u8; MAX_UDP_DATAGRAM_LEN],
+                last_src: None,
+            })),
         })
     }
 
@@ -120,24 +139,44 @@ impl Transport for UdpTransport {
                 max: MAX_UDP_DATAGRAM_LEN,
             });
         }
-        self.socket
-            .send_to(&data, peer_addr)
-            .await
-            .map_err(|source| TransportError::SendFailed {
-                peer_addr: peer_addr.to_string(),
-                source,
-            })?;
+        // Fast-path numeric `SocketAddr` bypasses `ToSocketAddrs` adapter overhead on hot sends.
+        if let Ok(sa) = peer_addr.parse::<SocketAddr>() {
+            self.socket
+                .send_to(&data, sa)
+                .await
+                .map_err(|source| TransportError::SendFailed {
+                    peer_addr: peer_addr.to_string(),
+                    source,
+                })?;
+        } else {
+            self.socket
+                .send_to(&data, peer_addr)
+                .await
+                .map_err(|source| TransportError::SendFailed {
+                    peer_addr: peer_addr.to_string(),
+                    source,
+                })?;
+        }
         Ok(())
     }
 
     async fn recv_packet(&self) -> TransportResult<(String, Bytes)> {
-        let mut buf = self.recv_buf.lock().await;
+        let mut scratch = self.recv_scratch.lock().await;
         let (n, src) = self
             .socket
-            .recv_from(&mut buf)
+            .recv_from(&mut scratch.buf)
             .await
             .map_err(TransportError::RecvFailed)?;
-        Ok((src.to_string(), Bytes::copy_from_slice(&buf[..n])))
+        let payload = Bytes::copy_from_slice(&scratch.buf[..n]);
+        let src_str = match &scratch.last_src {
+            Some((cached_sa, cached_str)) if *cached_sa == src => cached_str.clone(),
+            _ => {
+                let s = src.to_string();
+                scratch.last_src = Some((src, s.clone()));
+                s
+            }
+        };
+        Ok((src_str, payload))
     }
 
     fn local_addr(&self) -> TransportResult<String> {

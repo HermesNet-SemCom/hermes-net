@@ -69,6 +69,8 @@ const HANDSHAKE_RETRY_MAX_INTERVAL: Duration = Duration::from_millis(500);
 const KEY_ROTATION_GRACE_WINDOW: Duration = Duration::from_secs(5);
 /// Maximum number of preceding receive epochs retained during simultaneous crossing re-handshakes.
 const MAX_PREVIOUS_RECV_EPOCHS: usize = 2;
+/// Maximum simultaneous unanswered outbound dials retained in `pending_dials` (anti-OOM bound).
+const MAX_PENDING_DIALS: usize = 1024;
 
 struct TaskAbortGuard(JoinHandle<()>);
 
@@ -1036,6 +1038,19 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn start_dial_with_task(&mut self, peer_addr: String, task_id: u32) {
+        if !self.pending_dials.contains_key(&peer_addr)
+            && self.pending_dials.len() >= MAX_PENDING_DIALS
+        {
+            if let Some(oldest_addr) = self
+                .pending_dials
+                .iter()
+                .min_by_key(|(_, pending)| pending.created_at)
+                .map(|(addr, _)| addr.clone())
+            {
+                self.pending_dials.remove(&oldest_addr);
+                debug!(peer = %oldest_addr, "evicted oldest pending dial at MAX_PENDING_DIALS cap");
+            }
+        }
         let hs = PendingHandshake::create(
             &self.config.identity,
             task_id,
@@ -1919,7 +1934,6 @@ impl<T: Transport> PortDriver<T> {
         let seq = verified_header.sequence_id;
         match SemanticPayload::decode(body) {
             Ok(payload) => {
-                let reassemble_done_us = monotonic_now_us();
                 self.stats.packets_received.fetch_add(1, Ordering::Relaxed);
                 let deliver_us = monotonic_now_us();
                 let stages = RecvStageTimestamps {
@@ -1928,7 +1942,7 @@ impl<T: Transport> PortDriver<T> {
                     msg_id: None,
                     first_wire_rx_us: wire_rx_us,
                     last_wire_rx_us: wire_rx_us,
-                    reassemble_done_us,
+                    reassemble_done_us: deliver_us,
                     deliver_us,
                 };
                 let received = ReceivedPacket {
@@ -2402,13 +2416,74 @@ impl<T: Transport> PortDriver<T> {
             }
         }
 
+        // Single-allocation fast path: uncompressed single-datagram send to a single peer
+        // serializes the payload directly inside the final AEAD wire buffer (zero intermediate copy).
+        let want_compress = (req.flags & FLAG_COMPRESSED) != 0;
+        let use_tracked =
+            self.policies.send_stage_hook.is_some() || self.policies.pacing_policy.is_some();
+        if !want_compress && !use_tracked {
+            let single_peer_id = match req.target {
+                SendTarget::Peer(target_id) => Some(target_id),
+                SendTarget::Broadcast if self.peers.len() == 1 => {
+                    self.peers.keys().next().copied()
+                }
+                SendTarget::Broadcast => None,
+            };
+            if let Some(peer_id) = single_peer_id {
+                if let Ok(encoded_len) = req.payload.encoded_len() {
+                    if encoded_len <= self.config.max_fragment_payload {
+                        if let Some(peer) = self.peers.get_mut(&peer_id) {
+                            let ts = now_ms();
+                            let my_node_id = self.my_node_id;
+                            let flags = req.flags & !FLAG_COMPRESSED;
+                            if let Some(seq) = peer.next_send_seq() {
+                                let header =
+                                    PacketHeader::new(flags, req.task_id, seq, ts, my_node_id);
+                                match GuardedPacket::seal_aad_to_wire_with(
+                                    &header.to_bytes(),
+                                    encoded_len,
+                                    |buf| req.payload.encode_into_unchecked(buf),
+                                    &peer.send_cipher,
+                                    seq,
+                                ) {
+                                    Ok(encrypted) => {
+                                        permit.send(WireBatch::Single(WireFrame::EncryptedData {
+                                            peer_addr: peer.peer_addr.clone(),
+                                            packet: encrypted,
+                                            count_message: true,
+                                            is_control: false,
+                                            count_control_frame: false,
+                                        }));
+                                        if self
+                                            .config
+                                            .key_rotation
+                                            .and_then(|p| p.max_packets_per_session)
+                                            .is_some()
+                                        {
+                                            self.maybe_trigger_key_rotations();
+                                        }
+                                        return;
+                                    }
+                                    Err(err) => {
+                                        warn!(%err, "failed direct-sealing SemanticPacket");
+                                        return;
+                                    }
+                                }
+                            } else {
+                                warn!(peer = %peer.peer_addr, "AEAD sequence space exhausted; re-handshake required");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let Some(prepared) = self.prepare_outbound(req) else {
             return;
         };
         let ts = now_ms();
         let my_node_id = self.my_node_id;
-        let use_tracked =
-            self.policies.send_stage_hook.is_some() || self.policies.pacing_policy.is_some();
 
         let batch = if use_tracked {
             let mut frames = Vec::new();

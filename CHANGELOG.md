@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [1.1.1] — 2026-12-29
+
+### Performance
+- **Zero-Intermediate-Alloc Direct AEAD Sealing & Zero-Alloc In-Place Decryption (`hermes-net-guard`, `hermes-net-core`)**: Added `GuardedPacket::seal_aad_to_wire_with` (stack-packed 84-byte wire prefix + 14-byte payload prefix via `SemanticPayload::encoded_len` / `encode_into_unchecked`) and `GuardedPacket::decrypt_wire_bytes` (zero-allocation in-place ChaCha20-Poly1305 decryption via `Bytes::try_into_mut()` on uniquely owned receive buffers, with automatic shared-buffer fallback), eliminating intermediate payload copies on both transmit and steady-state receive hot paths.
+- **Branchless GF(2⁸) Reed-Solomon 256×256 LUT (`hermes-net-core::fec`)**: Replaced dual `log`/`exp` table lookups and per-byte branches in `gf_mul_add_slice` with a cache-friendly 64 KiB direct multiplication lookup table (`dst[i] ^= row[src[i]]`), accelerating Prefix UEP-FEC encoding & erasure recovery.
+- **Fast-Path Numeric UDP Send & Cached Peer Address Formatting (`hermes-net-transport::udp`)**: Bypassed Tokio's `ToSocketAddrs` adapter for numeric `SocketAddr` targets and cached the most recent peer's formatted `SocketAddr` string on `recv_packet()`.
+- **Pre-Allocated Quantization Loops & Buffer-Reusing AoIS Gate (`hermes-net-core`)**: Replaced per-element `BytesMut::put_slice` calls with slice-zipped pre-allocated `Vec<u8>` loops in `quantize.rs`, and reused `SemanticGate::last_sent` in-place to eliminate steady-state allocations.
+- **Expanded Criterion Benchmarks**: Added `fec_cauchy_rs_32kb` (`k=16, m=8`) and `quantize_4096_fp32` (`fp16` / `qint8`) benchmarks to `benches/latency_throughput.rs`.
+
+### Fixed & Hardened
+- **QINT8 Non-Finite Input & Scale Hardening**: Sanitized `NaN` / `±Inf` tensor inputs during `quantize_fp32_to_qint8` and rejected non-finite `scale` headers in `dequantize_qint8_to_fp32`.
+- **Fragment Offset Spoofing Guard**: Enforced `frag_idx == 0 ⇔ frag_offset == 0` in `FragmentHeader::decode_chunk` so spoofed overlapping offset-0 fragments cannot corrupt `contiguous_prefix_bytes`.
+- **Bounded `pending_dials` Cap**: Added `MAX_PENDING_DIALS = 1024` oldest-entry eviction in `PortDriver::start_dial_with_task` to keep memory strictly bounded even when `peer_timeout` is disabled.
+- **O(1) Long-Idle Jump Guard for `ExogenousChannelTransport::MarkovV1`**: Capped synchronous slot catch-up at `250,000` slots with deterministic seeded jump-to-stationarity so long-idle processes never stall async worker threads.
+
+---
+
 ## [1.1.0] — 2026-12-29
 
 ### Added

@@ -6,7 +6,7 @@
 //! - ISFR monotonic prefix truncation (`DTYPE_FP32_PREFIX` / `DTYPE_FP16_PREFIX`) with
 //!   automatic zero-filled tail expansion
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use half::f16;
 
 use crate::error::{HermesError, HermesResult};
@@ -30,7 +30,11 @@ fn prefix_keep_count(total_elems: usize, keep_ratio: f32) -> usize {
     if total_elems == 0 {
         return 0;
     }
-    let ratio = keep_ratio.clamp(0.0, 1.0);
+    let ratio = if keep_ratio.is_finite() {
+        keep_ratio.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     ((total_elems as f32 * ratio).ceil() as usize).clamp(1, total_elems)
 }
 
@@ -38,12 +42,17 @@ fn prefix_keep_count(total_elems: usize, keep_ratio: f32) -> usize {
 pub fn quantize_fp32_to_fp16(fp32_bytes: &[u8]) -> HermesResult<Bytes> {
     validate_fp32_len(fp32_bytes, "FP32")?;
     let count = fp32_bytes.len() / 4;
-    let mut out = BytesMut::with_capacity(count * 2);
-    for chunk in fp32_bytes.as_chunks::<4>().0 {
-        let v = f32::from_le_bytes(*chunk);
-        out.put_slice(&f16::from_f32(v).to_le_bytes());
+    let mut out = vec![0u8; count * 2];
+    for (src, dst) in fp32_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<2>().0.iter_mut())
+    {
+        let v = f32::from_le_bytes(*src);
+        *dst = f16::from_f32(v).to_le_bytes();
     }
-    Ok(out.freeze())
+    Ok(Bytes::from(out))
 }
 
 /// Converts contiguous little-endian `FP16` bytes back into `FP32` bytes.
@@ -55,17 +64,23 @@ pub fn dequantize_fp16_to_fp32(fp16_bytes: &[u8]) -> HermesResult<Bytes> {
         )));
     }
     let count = fp16_bytes.len() / 2;
-    let mut out = BytesMut::with_capacity(count * 4);
-    for chunk in fp16_bytes.as_chunks::<2>().0 {
-        let v = f16::from_le_bytes(*chunk).to_f32();
-        out.put_slice(&v.to_le_bytes());
+    let mut out = vec![0u8; count * 4];
+    for (src, dst) in fp16_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let v = f16::from_le_bytes(*src).to_f32();
+        *dst = v.to_le_bytes();
     }
-    Ok(out.freeze())
+    Ok(Bytes::from(out))
 }
 
 /// Performs symmetric per-tensor `FP32 -> QINT8` quantization (~4× bandwidth reduction).
 ///
 /// Output layout: `scale: f32 (4 bytes LE) || q_0..q_{N-1}: i8 (N bytes)`.
+/// Non-finite inputs (`NaN` / `±Inf`) are clamped/zeroed safely so outliers cannot corrupt scale.
 pub fn quantize_fp32_to_qint8(fp32_bytes: &[u8]) -> HermesResult<Bytes> {
     validate_fp32_len(fp32_bytes, "FP32")?;
 
@@ -81,14 +96,22 @@ pub fn quantize_fp32_to_qint8(fp32_bytes: &[u8]) -> HermesResult<Bytes> {
     let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
     let inv_scale = 1.0 / scale;
 
-    let mut out = BytesMut::with_capacity(QINT8_SCALE_HEADER_LEN + chunks.len());
-    out.put_slice(&scale.to_le_bytes());
-    for chunk in chunks {
+    let mut out = vec![0u8; QINT8_SCALE_HEADER_LEN + chunks.len()];
+    out[..QINT8_SCALE_HEADER_LEN].copy_from_slice(&scale.to_le_bytes());
+    for (chunk, dst) in chunks.iter().zip(out[QINT8_SCALE_HEADER_LEN..].iter_mut()) {
         let v = f32::from_le_bytes(*chunk);
-        let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
-        out.put_i8(q);
+        let q = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else if v.is_sign_positive() && v.is_infinite() {
+            127i8
+        } else if v.is_sign_negative() && v.is_infinite() {
+            -127i8
+        } else {
+            0i8
+        };
+        *dst = q as u8;
     }
-    Ok(out.freeze())
+    Ok(Bytes::from(out))
 }
 
 /// Dequantizes a `QINT8` payload (`4-byte LE f32 scale || N i8 values`) back into `FP32` bytes.
@@ -100,14 +123,19 @@ pub fn dequantize_qint8_to_fp32(qint8_bytes: &[u8]) -> HermesResult<Bytes> {
         });
     }
     let scale = f32::from_le_bytes(qint8_bytes[0..4].try_into().expect("4 bytes"));
+    if !scale.is_finite() {
+        return Err(HermesError::MalformedPacket(
+            "QINT8 scale header is non-finite".to_string(),
+        ));
+    }
     let quant_slice = &qint8_bytes[QINT8_SCALE_HEADER_LEN..];
 
-    let mut out = BytesMut::with_capacity(quant_slice.len() * 4);
-    for &b in quant_slice {
+    let mut out = vec![0u8; quant_slice.len() * 4];
+    for (&b, dst) in quant_slice.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         let v = (b as i8 as f32) * scale;
-        out.put_slice(&v.to_le_bytes());
+        *dst = v.to_le_bytes();
     }
-    Ok(out.freeze())
+    Ok(Bytes::from(out))
 }
 
 /// Truncates a contiguous little-endian `FP32` tensor to its leading `keep_ratio` (`0.0..=1.0`)

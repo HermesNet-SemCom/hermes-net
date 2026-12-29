@@ -209,6 +209,9 @@ impl FecParityHeader {
 struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
+    /// Direct 256×256 GF(2⁸) multiplication lookup table (64 KiB) enabling branchless single-lookup
+    /// `dst[i] ^= row[src[i]]` inner loops during Reed-Solomon encoding and erasure recovery.
+    mul: Box<[[u8; 256]; 256]>,
 }
 
 fn gf_tables() -> &'static GfTables {
@@ -228,17 +231,21 @@ fn gf_tables() -> &'static GfTables {
         for i in 255..512usize {
             exp[i] = exp[i - 255];
         }
-        GfTables { exp, log }
+        let mut mul = Box::new([[0u8; 256]; 256]);
+        for a in 1..256usize {
+            let log_a = log[a] as usize;
+            let row = &mut mul[a];
+            for (b, slot) in row.iter_mut().enumerate().skip(1) {
+                *slot = exp[log_a + log[b] as usize];
+            }
+        }
+        GfTables { exp, log, mul }
     })
 }
 
 #[inline]
 fn gf_mul(a: u8, b: u8, t: &GfTables) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        t.exp[t.log[a as usize] as usize + t.log[b as usize] as usize]
-    }
+    t.mul[a as usize][b as usize]
 }
 
 #[inline]
@@ -266,11 +273,9 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8, t: &GfTables) {
         }
         return;
     }
-    let log_c = t.log[coeff as usize] as usize;
+    let row = &t.mul[coeff as usize];
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        if s != 0 {
-            *d ^= t.exp[log_c + t.log[s as usize] as usize];
-        }
+        *d ^= row[s as usize];
     }
 }
 

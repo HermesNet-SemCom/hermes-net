@@ -116,15 +116,40 @@ impl GuardedPacket<Plain> {
         cipher: &ChaCha20Poly1305,
         nonce_u64: u64,
     ) -> GuardResult<SealedWireFrame> {
+        Self::seal_aad_to_wire_with(
+            header_aad,
+            plaintext_body.len(),
+            |buf| buf.put_slice(plaintext_body),
+            cipher,
+            nonce_u64,
+        )
+    }
+
+    /// Single-allocation AEAD seal invoking `write_body` to serialize plaintext directly into the
+    /// final Section 3.1 wire buffer immediately after the 84-byte `(header || nonce || tag)`
+    /// prefix, then encrypting in place with ChaCha20-Poly1305.
+    #[inline]
+    pub fn seal_aad_to_wire_with<F>(
+        header_aad: &[u8; WIRE_HEADER_LEN],
+        body_len: usize,
+        write_body: F,
+        cipher: &ChaCha20Poly1305,
+        nonce_u64: u64,
+    ) -> GuardResult<SealedWireFrame>
+    where
+        F: FnOnce(&mut BytesMut),
+    {
         let nonce_bytes = make_nonce(nonce_u64);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let total = MIN_ENCRYPTED_WIRE_LEN + plaintext_body.len();
+        let mut prefix = [0u8; MIN_ENCRYPTED_WIRE_LEN];
+        prefix[0..WIRE_HEADER_LEN].copy_from_slice(header_aad);
+        prefix[WIRE_HEADER_LEN..WIRE_HEADER_LEN + NONCE_LEN].copy_from_slice(&nonce_bytes);
+
+        let total = MIN_ENCRYPTED_WIRE_LEN + body_len;
         let mut wire = BytesMut::with_capacity(total);
-        wire.put_slice(header_aad);
-        wire.put_slice(&nonce_bytes);
-        wire.put_slice(&[0u8; TAG_LEN]);
-        wire.put_slice(plaintext_body);
+        wire.put_slice(&prefix);
+        write_body(&mut wire);
 
         let tag_raw = cipher
             .encrypt_in_place_detached(nonce, header_aad, &mut wire[MIN_ENCRYPTED_WIRE_LEN..])
@@ -212,6 +237,44 @@ impl GuardedPacket<Plain> {
 }
 
 impl GuardedPacket<Encrypted> {
+    /// Zero-allocation in-place AEAD verification and decryption when `wire` is uniquely owned
+    /// (the common path on live UDP/QUIC/SHM receives), transparently falling back to
+    /// [`Self::decrypt_from_wire`] if `wire` has additional shared references.
+    pub fn decrypt_wire_bytes(
+        wire: Bytes,
+        cipher: &ChaCha20Poly1305,
+        nonce_u64: u64,
+    ) -> GuardResult<Bytes> {
+        if wire.len() < MIN_ENCRYPTED_WIRE_LEN {
+            return Err(GuardError::InvalidFrame(format!(
+                "wire packet too short: expected >= {MIN_ENCRYPTED_WIRE_LEN} bytes, got {}",
+                wire.len()
+            )));
+        }
+        let expected_nonce = make_nonce(nonce_u64);
+        if &wire[WIRE_HEADER_LEN..WIRE_HEADER_LEN + NONCE_LEN] != expected_nonce.as_slice() {
+            return Err(GuardError::CryptoError(
+                "nonce mismatch against header sequence_id".to_string(),
+            ));
+        }
+
+        match wire.try_into_mut() {
+            Ok(mut buf) => {
+                let (meta, ciphertext) = buf.split_at_mut(MIN_ENCRYPTED_WIRE_LEN);
+                let header_aad = &meta[0..WIRE_HEADER_LEN];
+                let nonce = Nonce::from_slice(&meta[WIRE_HEADER_LEN..WIRE_HEADER_LEN + NONCE_LEN]);
+                let tag = Tag::from_slice(
+                    &meta[WIRE_HEADER_LEN + NONCE_LEN..WIRE_HEADER_LEN + NONCE_LEN + TAG_LEN],
+                );
+                cipher
+                    .decrypt_in_place_detached(nonce, header_aad, ciphertext, tag)
+                    .map_err(|e| GuardError::CryptoError(e.to_string()))?;
+                Ok(buf.freeze().slice(MIN_ENCRYPTED_WIRE_LEN..))
+            }
+            Err(shared) => Self::decrypt_from_wire(&shared, cipher, nonce_u64),
+        }
+    }
+
     /// Single-allocation fast-path AEAD verification and decryption directly from a raw Section 3.1
     /// wire buffer (`header (56B) || nonce (12B) || tag (16B) || ciphertext`), avoiding allocating
     /// a separate header `Vec<u8>`.

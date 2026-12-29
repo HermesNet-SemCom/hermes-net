@@ -209,54 +209,83 @@ impl SemanticPayload {
         }
     }
 
-    /// Serializes the payload into a compact big-endian byte buffer.
-    pub fn encode(&self) -> HermesResult<Bytes> {
+    /// Returns the exact serialized byte length of this payload after validating metadata bounds.
+    #[inline]
+    pub fn encoded_len(&self) -> HermesResult<usize> {
+        match self {
+            Self::LatentTensor {
+                dtype, raw_bytes, ..
+            } => {
+                Self::dtype_width(*dtype)?;
+                u32::try_from(raw_bytes.len()).map_err(|_| {
+                    HermesError::MalformedPacket("latent tensor exceeds u32::MAX bytes".to_string())
+                })?;
+                Ok(1 + 8 + 1 + 4 + raw_bytes.len())
+            }
+            Self::DiscreteTokens(tokens) => {
+                u32::try_from(tokens.len()).map_err(|_| {
+                    HermesError::MalformedPacket(
+                        "discrete token count exceeds u32::MAX".to_string(),
+                    )
+                })?;
+                Ok(1 + 4 + tokens.len() * 4)
+            }
+            Self::RawBytes(raw) => {
+                u32::try_from(raw.len()).map_err(|_| {
+                    HermesError::MalformedPacket("raw payload exceeds u32::MAX bytes".to_string())
+                })?;
+                Ok(1 + 4 + raw.len())
+            }
+        }
+    }
+
+    /// Appends the big-endian wire encoding of this payload directly into `buf` (zero extra alloc).
+    ///
+    /// Caller must have already validated metadata via [`Self::encoded_len`].
+    #[inline]
+    pub(crate) fn encode_into_unchecked(&self, buf: &mut BytesMut) {
         match self {
             Self::LatentTensor {
                 dims,
                 dtype,
                 raw_bytes,
             } => {
-                Self::dtype_width(*dtype)?;
-                let byte_len = u32::try_from(raw_bytes.len()).map_err(|_| {
-                    HermesError::MalformedPacket("latent tensor exceeds u32::MAX bytes".to_string())
-                })?;
-
-                let mut buf = BytesMut::with_capacity(1 + 8 + 1 + 4 + raw_bytes.len());
-                buf.put_u8(PAYLOAD_TAG_LATENT_TENSOR);
-                for &d in dims {
-                    buf.put_u16(d);
-                }
-                buf.put_u8(*dtype);
-                buf.put_u32(byte_len);
+                let mut prefix = [0u8; 14];
+                prefix[0] = PAYLOAD_TAG_LATENT_TENSOR;
+                prefix[1..3].copy_from_slice(&dims[0].to_be_bytes());
+                prefix[3..5].copy_from_slice(&dims[1].to_be_bytes());
+                prefix[5..7].copy_from_slice(&dims[2].to_be_bytes());
+                prefix[7..9].copy_from_slice(&dims[3].to_be_bytes());
+                prefix[9] = *dtype;
+                prefix[10..14].copy_from_slice(&(raw_bytes.len() as u32).to_be_bytes());
+                buf.put_slice(&prefix);
                 buf.put_slice(raw_bytes);
-                Ok(buf.freeze())
             }
             Self::DiscreteTokens(tokens) => {
-                let count = u32::try_from(tokens.len()).map_err(|_| {
-                    HermesError::MalformedPacket(
-                        "discrete token count exceeds u32::MAX".to_string(),
-                    )
-                })?;
-                let mut buf = BytesMut::with_capacity(1 + 4 + tokens.len() * 4);
-                buf.put_u8(PAYLOAD_TAG_DISCRETE_TOKENS);
-                buf.put_u32(count);
+                let mut prefix = [0u8; 5];
+                prefix[0] = PAYLOAD_TAG_DISCRETE_TOKENS;
+                prefix[1..5].copy_from_slice(&(tokens.len() as u32).to_be_bytes());
+                buf.put_slice(&prefix);
                 for &tok in tokens {
                     buf.put_u32(tok);
                 }
-                Ok(buf.freeze())
             }
             Self::RawBytes(raw) => {
-                let byte_len = u32::try_from(raw.len()).map_err(|_| {
-                    HermesError::MalformedPacket("raw payload exceeds u32::MAX bytes".to_string())
-                })?;
-                let mut buf = BytesMut::with_capacity(1 + 4 + raw.len());
-                buf.put_u8(PAYLOAD_TAG_RAW_BYTES);
-                buf.put_u32(byte_len);
+                let mut prefix = [0u8; 5];
+                prefix[0] = PAYLOAD_TAG_RAW_BYTES;
+                prefix[1..5].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+                buf.put_slice(&prefix);
                 buf.put_slice(raw);
-                Ok(buf.freeze())
             }
         }
+    }
+
+    /// Serializes the payload into a compact big-endian byte buffer.
+    pub fn encode(&self) -> HermesResult<Bytes> {
+        let len = self.encoded_len()?;
+        let mut buf = BytesMut::with_capacity(len);
+        self.encode_into_unchecked(&mut buf);
+        Ok(buf.freeze())
     }
 
     /// Decodes a compact big-endian payload, using zero-copy [`Bytes::slice`] for binary fields.
@@ -443,9 +472,10 @@ impl SemanticPacket {
             .into());
         }
 
-        // Authenticate and decrypt directly from wire slice BEFORE mutating the sliding window.
+        // Authenticate and decrypt directly in-place when uniquely owned BEFORE mutating the
+        // sliding replay window.
         let plain_body =
-            GuardedPacket::<Encrypted>::decrypt_from_wire(&wire, cipher, header.sequence_id)?;
+            GuardedPacket::<Encrypted>::decrypt_wire_bytes(wire, cipher, header.sequence_id)?;
 
         // Commit accepted sequence to the sliding replay window.
         if !replay_filter.check_and_update(
@@ -470,8 +500,21 @@ impl SemanticPacket {
     }
 
     /// Serializes, encrypts, and formats this packet directly into Section 3.1 wire bytes
-    /// using the single-allocation in-place AEAD fast path.
+    /// using the single-allocation in-place AEAD fast path (zero intermediate payload buffer
+    /// when uncompressed).
     pub fn seal_to_wire(&self, cipher: &ChaCha20Poly1305) -> HermesResult<Bytes> {
+        if !self.header.is_compressed() {
+            let body_len = self.payload.encoded_len()?;
+            let header_aad = self.header.to_bytes();
+            return Ok(GuardedPacket::seal_aad_to_wire_with(
+                &header_aad,
+                body_len,
+                |buf| self.payload.encode_into_unchecked(buf),
+                cipher,
+                self.header.sequence_id,
+            )?
+            .into_bytes());
+        }
         let payload_bytes = self.payload.encode()?;
         Self::seal_body_to_wire(&self.header, payload_bytes, cipher)
     }

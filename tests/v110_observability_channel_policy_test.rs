@@ -435,3 +435,75 @@ fn optional_serde_feature_covers_new_v110_dtos() {
     assert_serde::<ChannelSelfCheckReport>();
     assert_serde::<ExogenousChannelMode>();
 }
+
+#[test]
+fn v111_hardening_regressions_qint8_nan_fragment_offsets_and_markov_slot_jump() {
+    use hermes_net::core::{
+        dequantize_qint8_to_fp32, quantize_fp32_to_qint8, FragmentHeader,
+    };
+
+    // 1. QINT8 safely sanitizes NaN / ±Inf inputs without poisoning scale, and rejects non-finite scale on decode.
+    let nasty: Vec<u8> = [1.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let q8 = quantize_fp32_to_qint8(&nasty).expect("quantize non-finite");
+    let decoded = dequantize_qint8_to_fp32(&q8).expect("dequantize sanitized");
+    let vals: Vec<f32> = decoded
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert_eq!(vals[1], 0.0, "NaN must quantize to 0.0");
+
+    let mut bad_scale = vec![0u8; 8];
+    bad_scale[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(
+        dequantize_qint8_to_fp32(&bad_scale).is_err(),
+        "non-finite QINT8 scale header must be rejected"
+    );
+
+    // 2. FragmentHeader rejects spoofed offset-0 mismatch (frag_idx==0 with offset>0, or frag_idx>0 with offset==0).
+    let bad_f0 = FragmentHeader {
+        msg_id: 1,
+        frag_idx: 0,
+        frag_total: 2,
+        total_payload_len: 200,
+        frag_offset: 64,
+    }
+    .encode_chunk(&[0u8; 64]);
+    assert!(FragmentHeader::decode_chunk(bad_f0).is_err());
+
+    let bad_f1 = FragmentHeader {
+        msg_id: 1,
+        frag_idx: 1,
+        frag_total: 2,
+        total_payload_len: 200,
+        frag_offset: 0,
+    }
+    .encode_chunk(&[0u8; 64]);
+    assert!(FragmentHeader::decode_chunk(bad_f1).is_err());
+
+    // 3. ExogenousChannelTransport MarkovV1 handles huge idle slot jumps deterministically in O(1) time.
+    let bus = LocalBus::new();
+    let cfg = ExogenousChannelConfig::markov_v1(
+        111,
+        "jump",
+        0,
+        ChannelSimConfig::ep1_wlan(0).loss_model,
+        Duration::from_millis(1),
+    );
+    let a = ExogenousChannelTransport::new(bus.bind("jump-a").unwrap(), cfg.clone());
+    let b = ExogenousChannelTransport::new(bus.bind("jump-b").unwrap(), cfg);
+    let t0 = Instant::now();
+    let d_a = a.eval_at_slot(10_000_000);
+    let d_b = b.eval_at_slot(10_000_000);
+    assert_eq!(d_a, d_b, "huge slot jump must remain 100% deterministic");
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "huge slot jump must execute in O(1) time, took {:?}",
+        t0.elapsed()
+    );
+}

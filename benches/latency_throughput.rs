@@ -10,7 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use hermes_net::core::{
-    HermesPort, PacketHeader, SemanticPacket, SemanticPayload, DTYPE_FP32,
+    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, quantize_fp32_to_fp16,
+    quantize_fp32_to_qint8, rs_encode_parity, HermesPort, PacketHeader, SemanticPacket,
+    SemanticPayload, DTYPE_FP32,
 };
 use hermes_net::guard::{cipher_from_key, ReplayFilter};
 
@@ -136,5 +138,50 @@ fn bench_udp_loopback_e2e(c: &mut Criterion) {
     echo_task.abort();
 }
 
-criterion_group!(benches, bench_crypto_pipeline, bench_udp_loopback_e2e);
+fn bench_fec_and_quantize(c: &mut Criterion) {
+    let mut fec_group = c.benchmark_group("fec_cauchy_rs_32kb");
+    let shard_len = 2048usize;
+    let k = 16usize;
+    let m = 8usize;
+    let shards: Vec<Vec<u8>> = (0..k)
+        .map(|i| (0..shard_len).map(|j| ((i * 31 + j * 17) & 0xFF) as u8).collect())
+        .collect();
+    let shard_refs: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+    fec_group.throughput(Throughput::Bytes((k * shard_len) as u64));
+    fec_group.bench_function("rs_encode_k16_m8_2kb", |b| {
+        b.iter(|| {
+            let parities = rs_encode_parity(black_box(&shard_refs), m, shard_len).expect("rs");
+            black_box(parities);
+        });
+    });
+    fec_group.finish();
+
+    let mut q_group = c.benchmark_group("quantize_4096_fp32");
+    let raw_fp32: Vec<u8> = (0..4096u32)
+        .flat_map(|i| (((i as f32) - 2048.0) * 0.005).to_le_bytes())
+        .collect();
+    q_group.throughput(Throughput::Bytes(raw_fp32.len() as u64));
+    q_group.bench_function("fp16_roundtrip", |b| {
+        b.iter(|| {
+            let fp16 = quantize_fp32_to_fp16(black_box(&raw_fp32)).expect("q16");
+            let back = dequantize_fp16_to_fp32(&fp16).expect("dq16");
+            black_box(back);
+        });
+    });
+    q_group.bench_function("qint8_roundtrip", |b| {
+        b.iter(|| {
+            let q8 = quantize_fp32_to_qint8(black_box(&raw_fp32)).expect("q8");
+            let back = dequantize_qint8_to_fp32(&q8).expect("dq8");
+            black_box(back);
+        });
+    });
+    q_group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_crypto_pipeline,
+    bench_udp_loopback_e2e,
+    bench_fec_and_quantize
+);
 criterion_main!(benches);

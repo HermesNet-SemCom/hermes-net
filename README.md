@@ -1,4 +1,4 @@
-# Hermes-Net (`v1.1.0`)
+# Hermes-Net (`v1.1.1`)
 
 [![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
 [![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)

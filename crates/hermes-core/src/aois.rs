@@ -237,7 +237,15 @@ impl SemanticGate {
 
         if should_send {
             self.virtual_queue_bytes += cost;
-            self.last_sent = Some(latent.to_vec());
+            match &mut self.last_sent {
+                Some(prev) => {
+                    prev.clear();
+                    prev.extend_from_slice(latent);
+                }
+                None => {
+                    self.last_sent = Some(latent.to_vec());
+                }
+            }
             self.last_sent_at = Some(now);
         }
 
