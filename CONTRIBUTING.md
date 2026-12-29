@@ -14,18 +14,18 @@ Thank you for contributing to **Hermes-Net**!
 Before opening a pull request, run:
 
 ```bash
-# 1. Strict Clippy across default, QUIC, and Python bindings
+# 1. Strict Clippy across default, QUIC+Serde, and Python bindings
 cargo clippy --workspace --exclude hermes-py --all-targets -- -D warnings
-cargo clippy --workspace --exclude hermes-py --features hermes-net-transport/quic --all-targets -- -D warnings
+cargo clippy --workspace --exclude hermes-py --features quic,serde --all-targets -- -D warnings
 cargo clippy -p hermes-py --features extension-module -- -D warnings
 
 # 2. Strict Rustdoc (0 warnings, 0 missing docs)
 RUSTDOCFLAGS="-D warnings -D missing-docs" cargo doc --workspace --exclude hermes-py --no-deps
-RUSTDOCFLAGS="-D warnings -D missing-docs" cargo doc -p hermes-net-transport --features quic --no-deps
+RUSTDOCFLAGS="-D warnings -D missing-docs" cargo doc -p hermes-net --all-features --no-deps
 
-# 3. Full Rust + QUIC + Conformance test suites
+# 3. Full Rust + QUIC + Serde + Conformance test suites
 cargo test --workspace --exclude hermes-py
-cargo test --workspace --exclude hermes-py --features hermes-net-transport/quic
+cargo test --workspace --exclude hermes-py --features quic,serde
 
 # 4. Audit crates.io packaging hygiene
 for pkg in hermes-net-guard hermes-net-transport hermes-net-core hermes-net; do

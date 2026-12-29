@@ -3,8 +3,11 @@
 [![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
 [![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)
 [![Crates.io Downloads](https://img.shields.io/crates/d/hermes-net.svg)](https://crates.io/crates/hermes-net)
+[![PyPI](https://img.shields.io/pypi/v/hermes-net.svg)](https://pypi.org/project/hermes-net/)
+[![Python Versions](https://img.shields.io/pypi/pyversions/hermes-net.svg)](https://pypi.org/project/hermes-net/)
 [![CI](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/ci.yml/badge.svg)](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/ci.yml)
 [![Publish CI](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/publish.yml/badge.svg)](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/publish.yml)
+[![PyPI CI](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/pypi.yml/badge.svg)](https://github.com/HermesNet-SemCom/hermes-net/actions/workflows/pypi.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/hermes-net.svg)](LICENSE-MIT)
 
 > **A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems (MAS) and edge intelligence.**
@@ -61,8 +64,8 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v1.1.0; MSRV 1.88; `[workspace.lints]`; optional `quic` & `serde`)
-├── CHANGELOG.md                # Full Keep-a-Changelog release history (v0.1.0 – v1.1.0)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v1.1.1; MSRV 1.88; `[workspace.lints]`; optional `quic` & `serde`)
+├── CHANGELOG.md                # Full Keep-a-Changelog release history (v0.1.0 – v1.1.1)
 ├── CONTRIBUTING.md             # Contributor architecture & local verification checklist
 ├── SECURITY.md                 # Security policy, threat-model summary & vulnerability disclosure
 ├── deny.toml                   # `cargo-deny` supply-chain, license & RustSec advisory policy
@@ -100,14 +103,16 @@ hermes-net/
 │   ├── v070_relay_roaming_abr_erasure_shm_test.rs   # Zero-knowledge relay, roaming + spoof defense, queue/multicast ABR, erasure meta & 1.5 MiB SHM
 │   ├── v080_hole_punch_multipath_openmetrics_test.rs # Auto NAT hole-punching, MultiPath failover/critical redundancy, OpenMetrics & QUIC
 │   ├── v090_deadline_progressive_fuzz_chaos_test.rs  # Deadline TTL pruning, ProgressivePrefix, 12k adversarial parser fuzz & 16-node chaos mesh
-│   └── v100_conformance_vectors_test.rs              # Frozen SPEC-v1 byte-exact golden test vectors & SemVer 1.0 API surface check
+│   ├── v100_conformance_vectors_test.rs              # Frozen SPEC-v1 byte-exact golden test vectors & SemVer 1.0 API surface check
+│   └── v110_observability_channel_policy_test.rs     # Monotonic stage attribution, burst/queueing telemetry, Markov self-check, policies & v1.1.1 hardening regressions
 ├── benches/
-│   └── latency_throughput.rs   # Criterion benchmarks for 1x128 FP32 crypto & UDP loopback RTT
+│   └── latency_throughput.rs   # Criterion benchmarks: 1x128 FP32 crypto, UDP loopback RTT, GF(2⁸) RS FEC & FP16/QINT8 quantization
 ├── docs/
 │   ├── SPEC-v1.md              # Frozen normative RFC-style Wire Protocol v1 specification (1.x compatibility guarantee)
+│   ├── ROADMAP.md              # Post-v1.0.0 technical roadmap & literature tracking workflow
 │   ├── conformance/
 │   │   └── v1_test_vectors.json # Deterministic cross-language golden wire & crypto test vectors
-│   ├── v0.1.0-plan.md … v1.0.0-plan.md # Milestone baseline plans (v0.1.0 – v1.0.0)
+│   ├── v0.1.0-plan.md … v1.1.0-plan.md # Milestone baseline plans (v0.1.0 – v1.1.0)
 │   └── papers/                 # Frontier semantic communication paper reading notes (01–23)
 ├── LICENSE-MIT
 └── LICENSE-APACHE
@@ -144,7 +149,9 @@ Every encrypted data frame follows a compact byte-aligned layout where the entir
 
 ## Quick Start
 
-### 0. Install from crates.io (Rust)
+### 0. Install from crates.io (Rust) & PyPI (Python)
+
+**Rust (`crates.io`)**:
 
 ```bash
 cargo add hermes-net
@@ -154,9 +161,15 @@ Or add directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hermes-net = "1.0.0"
+hermes-net = "1.1.1"
 # Optional features: RFC 9221 QUIC Datagram transport and/or Serde DTO serialization:
-# hermes-net = { version = "1.0.0", features = ["quic", "serde"] }
+# hermes-net = { version = "1.1.1", features = ["quic", "serde"] }
+```
+
+**Python (`PyPI`, prebuilt `abi3-py39` wheels for Linux `x86_64`/`aarch64` & macOS `arm64`)**:
+
+```bash
+pip install hermes-net
 ```
 
 ### 1. Rust Core: Build, Test & Run Examples
@@ -168,8 +181,8 @@ Requirements: Rust 2021 Edition toolchain (`rustc >= 1.88.0`, MSRV enforced in C
 cargo check --workspace --exclude hermes-py --all-targets
 cargo clippy --workspace --exclude hermes-py --all-targets -- -D warnings
 
-# Run all 131 unit, integration, conformance, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, events, IPC, relay, NAT upgrade, multipath, OpenMetrics, deadline TTL, progressive prefix, 12k fuzz & 16-node chaos suites (134 with --all-features)
-cargo test --workspace --exclude hermes-py
+# Run all 141 default unit, integration, conformance, mesh, concurrency, FEC, AoIS, telemetry, KB alignment, control-plane, events, IPC, relay, NAT upgrade, multipath, OpenMetrics, deadline TTL, progressive prefix, 12k fuzz, 16-node chaos, observability & policy suites (145 with --features quic,serde)
+cargo test --workspace --exclude hermes-py --features quic,serde
 
 # Run standalone operations CLI (relay + HTTP /metrics, LAN discovery, loopback bench)
 cargo run -p hermes-cli -- bench --frames 200 --bytes 4096
@@ -235,17 +248,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 2. Python Bindings (`hermes_net`): Build & Run MARL / Mesh Demos
+### 2. Python Bindings (`hermes_net`): Install, Build & Run MARL / Mesh Demos
 
-Requirements: Python 3.9+, `maturin`, `numpy`.
+Requirements: Python 3.9+, `numpy` (prebuilt wheels via PyPI require **no** Rust toolchain; building from source requires `maturin` and Rust >= 1.88).
 
 ```bash
-# Create virtual environment and install build/runtime dependencies
+# Option A (Recommended): Install prebuilt abi3-py39 wheel directly from PyPI
+pip install hermes-net
+
+# Option B (Contributors / From source): Build locally with maturin
 python3 -m venv .venv
 source .venv/bin/activate
 pip install maturin numpy
-
-# Build and install the optimized abi3-py39 native extension
 maturin develop --release --manifest-path crates/hermes-py/Cargo.toml
 
 # Run 2-process MARL latency verification (200 rounds of 1x128 FP32)
@@ -335,9 +349,12 @@ cargo bench --bench latency_throughput
 
 | Benchmark | Metric | Notes |
 | :--- | :--- | :--- |
-| `semantic_crypto_1x128_fp32/seal_to_wire` (`512 B`) | **`1.50 µs`** (`325.4 MiB/s`) | Zero-header-alloc `SealedWireFrame` in-place ChaCha20-Poly1305 AEAD (`-9.8%` latency) |
-| `semantic_crypto_1x128_fp32/seal_and_open_from_wire` (`512 B`) | **`3.08 µs`** (`158.6 MiB/s`) | Zero-header-alloc `decrypt_from_wire` + 64-bit replay check (`-8.3%` latency) |
-| `udp_loopback_e2e_1x128_fp32/encrypted_udp_echo_rtt` (`512 B`) | **`50.0 µs`** (`0.050 ms`, `19.52 MiB/s`) | Rust Criterion live encrypted UDP echo RTT (`-27.5%` latency / `+38.0%` throughput via single-alloc `SealedWireFrame` TX/RX) |
+| `semantic_crypto_1x128_fp32/seal_to_wire` (`512 B`) | **`1.50 µs`** (`325.1 MiB/s`) | Zero-intermediate-alloc `GuardedPacket::seal_aad_to_wire_with` + stack-packed 84B/14B headers |
+| `semantic_crypto_1x128_fp32/seal_and_open_from_wire` (`512 B`) | **`3.02 µs`** (`161.6 MiB/s`) | Zero-alloc in-place `GuardedPacket::decrypt_wire_bytes` + 64-bit replay check |
+| `udp_loopback_e2e_1x128_fp32/encrypted_udp_echo_rtt` (`512 B`) | **`55.5 µs`** (`0.056 ms`, `17.60 MiB/s`) | Rust Criterion live encrypted UDP echo RTT (includes `v1.1.0` monotonic stage attribution & burst-loss telemetry) |
+| `fec_cauchy_rs_32kb/rs_encode_k16_m8_2kb` (`32 KiB`, `k=16, m=8`) | **`91.4 µs`** (`342.0 MiB/s`) | Pure-Rust branchless GF(2⁸) 256×256 LUT Cauchy Reed-Solomon parity encoding |
+| `quantize_4096_fp32/fp16_roundtrip` (`16 KiB` FP32) | **`2.87 µs`** (`5.32 GiB/s`) | Pre-allocated slice-chunked FP32 ↔ FP16 roundtrip |
+| `quantize_4096_fp32/qint8_roundtrip` (`16 KiB` FP32) | **`13.49 µs`** (`1.13 GiB/s`) | Pre-allocated FP32 ↔ QINT8 symmetric quantization roundtrip (with non-finite input/scale guard) |
 | `examples/v030_semantic_control_bench.rs` (`8 KiB` ISFR latent, **15% UDP loss**) | **Baseline: `54.2%` delivered (`24/24` sent)**<br>**Hermes v0.3.0: `100.0%` delivered (`6/24` sent)** | `75%` traffic reduction via AoIS `SemanticGate`, `4` zero-RTT FEC recoveries, `mean_cos = 0.9982` |
 | `examples/hermes_bench.rs` (`8 KiB` ISFR latent, 20 Hz, **ResiGLC EP1/EP2/EP3**, `seed=42`) | **`EP1_WLAN`**: TCP-ARQ `p99=230.2 ms` (`AoIS=0.0351`) vs. **Hermes FP32+UEP `p99=47.6 ms` (`AoIS=0.0014`, `Cos=0.9987`)**<br>**`EP3_GSM`**: TCP-ARQ `p99=2583.0 ms` (`12.5%` deliv., `AoIS=1.4032`) vs. **Hermes FP32+UEP `p99=47.6 ms` (`62.5%` deliv., `AoIS=0.0096`, `Cos=0.9918`)** | **54× lower p99 tail latency** & **146× better AoIS** vs. HOL-blocking TCP-ARQ on harsh cellular bursts; `AoIS+FP16+UEP` cuts wire rate **-80%** (`31.3 KB/s`, `30%` duty cycle) |
 | `examples/v040_burst_channel_ablation.rs` (`4096-dim`, **ResiGLC 3-State Markov**, `seed=2026`) | **`EP2 (GSM ~8%)`**: Baseline `20.0%` → **Hermes `100.0%`**<br>**`EP1 (WLAN ~14%)`**: Baseline `13.3%` → **Hermes `100.0%`**<br>**`EP3 (GSM ~32%)`**: Baseline `6.7%` → **Hermes `86.7%`** | **13× delivery gain** on harsh cellular bursts via `FP16` + Prefix UEP-FEC + `PrefixPartial` (`12–18` zero-RTT FEC recoveries) |
@@ -352,15 +369,15 @@ cargo bench --bench latency_throughput
 - **Compile-time Typestate**: Verified via `compile_fail` doctest in `hermes-guard` that `GuardedPacket<Plain>` cannot be passed to encrypted transmit boundaries—enforced uniformly across data, fragments, FEC parity shards, and telemetry probes.
 - **Full-Duplex Concurrency**: `PortDriver` decouples inbound UDP polling from outbound transmission via a dedicated writer task with a high-priority control lane (handshakes + telemetry) and a bounded `WireBatch` data lane, while `hermes-py` shares a single process-wide Tokio runtime (`OnceLock`).
 - **Key Hygiene & Nonce Safety**: Raw 256-bit `SessionKeys` are wiped via `zeroize` on `Drop`; per-peer `send_seq` enforces checked monotonic increment (never wrapping nonces), and AoIS staleness overwriting executes *prior* to sequence allocation.
-- **Tamper, Replay, Forgery, Relay & Misalignment Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` / `FLAG_CONTROL_PLANE` / `DiscoveryBeacon` / relay `Register` / spoofed address-roaming injections are silently dropped without poisoning `ReplayFilter`, `LinkMetrics`, peer addresses, peer subscriptions, or discovery tables; `AlignmentPolicy` blocks KB/ontology mismatches at handshake time; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD.
-- **Test, Doc, Conformance & Packaging Coverage**: **131 / 131** default Rust workspace tests & doctests passing (**134 / 134** with `--all-features` [`quic` + `serde`], including **25 frozen `SPEC-v1` byte-exact golden conformance vectors**, **12,000** deterministic adversarial parser fuzz iterations across wire & SHM decoders, anti-OOM `16 MiB` fragment/`32 MiB` aggregate reassembly budget enforcement, and a **16-node** mixed mesh chaos test, plus end-to-end Python DLPack / CPU-CUDA-MPS `torch_bridge` / `SemanticAgentBus` / Unix IPC / Zero-Knowledge Relay / Auto NAT Direct Upgrade / OpenMetrics / Deadline TTL / Progressive Prefix / 1 MiB SHM Ring / `SPEC-v1` cross-language conformance verification), MSRV `1.88`, centralized `[workspace.lints]`, `deny.toml` + `cargo-semver-checks` CI, zero Clippy warnings (default + `quic` + `serde` + `hermes-py`), zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` across all 4 publishable crates.
+- **Tamper, Replay, Forgery, Relay & Misalignment Defense**: 100% of random single-byte bit-flips and forged `FLAG_TELEMETRY` / `FLAG_FEC_PARITY` / `FLAG_CONTROL_PLANE` / `DiscoveryBeacon` / relay `Register` / spoofed address-roaming injections are silently dropped without poisoning `ReplayFilter`, `LinkMetrics`, peer addresses, peer subscriptions, or discovery tables; `AlignmentPolicy` blocks KB/ontology mismatches at handshake time; LZ4 decompression enforces a `16 MiB` ceiling strictly post-AEAD; `v1.1.1` additionally enforces QINT8 non-finite input/scale sanitization, `(frag_idx == 0) == (frag_offset == 0)` fragment offset validation, bounded `pending_dials` (`MAX_PENDING_DIALS = 1024`), and O(1) long-idle catch-up clamping for `ExogenousChannelTransport::MarkovV1`.
+- **Test, Doc, Conformance & Packaging Coverage**: **141 / 141** default Rust workspace tests & doctests passing (**145 / 145** with `--features quic,serde`, including **25 frozen `SPEC-v1` byte-exact golden conformance vectors**, **12,000** deterministic adversarial parser fuzz iterations across wire & SHM decoders, anti-OOM `16 MiB` fragment/`32 MiB` aggregate reassembly budget enforcement, Markov stationary/autocorrelation mathematical self-checks, and a **16-node** mixed mesh chaos test, plus end-to-end Python DLPack / CPU-CUDA-MPS `torch_bridge` / `SemanticAgentBus` / Unix IPC / Zero-Knowledge Relay / Auto NAT Direct Upgrade / OpenMetrics / Deadline TTL / Progressive Prefix / 1 MiB SHM Ring / `SPEC-v1` cross-language conformance verification), MSRV `1.88`, centralized `[workspace.lints]`, `deny.toml` + `cargo-semver-checks` CI, zero Clippy warnings (default + `quic` + `serde` + `hermes-py`), zero missing rustdocs (`RUSTDOCFLAGS="-D warnings -D missing-docs"`), and audited `cargo package --list` + signed PyPI wheels (with Full Provenance) across all publishable packages.
 
 ---
 
 ## Documentation & Research Notes
 
-- **Frozen Wire Specification & Changelog**: [docs/SPEC-v1.md](docs/SPEC-v1.md) | [docs/conformance/v1_test_vectors.json](docs/conformance/v1_test_vectors.json) | [CHANGELOG.md](CHANGELOG.md)
-- **Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md) | [docs/v0.4.0-plan.md](docs/v0.4.0-plan.md) | [docs/v0.5.0-plan.md](docs/v0.5.0-plan.md) | [docs/v0.6.0-plan.md](docs/v0.6.0-plan.md) | [docs/v0.7.0-plan.md](docs/v0.7.0-plan.md) | [docs/v0.8.0-plan.md](docs/v0.8.0-plan.md) | [docs/v0.9.0-plan.md](docs/v0.9.0-plan.md) | [docs/v1.0.0-plan.md](docs/v1.0.0-plan.md)
+- **Frozen Wire Specification, Roadmap & Changelog**: [docs/SPEC-v1.md](docs/SPEC-v1.md) | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/conformance/v1_test_vectors.json](docs/conformance/v1_test_vectors.json) | [CHANGELOG.md](CHANGELOG.md)
+- **Release Plans & Baselines**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md) | [docs/v0.2.0-plan.md](docs/v0.2.0-plan.md) | [docs/v0.3.0-plan.md](docs/v0.3.0-plan.md) | [docs/v0.4.0-plan.md](docs/v0.4.0-plan.md) | [docs/v0.5.0-plan.md](docs/v0.5.0-plan.md) | [docs/v0.6.0-plan.md](docs/v0.6.0-plan.md) | [docs/v0.7.0-plan.md](docs/v0.7.0-plan.md) | [docs/v0.8.0-plan.md](docs/v0.8.0-plan.md) | [docs/v0.9.0-plan.md](docs/v0.9.0-plan.md) | [docs/v1.0.0-plan.md](docs/v1.0.0-plan.md) | [docs/v1.1.0-plan.md](docs/v1.1.0-plan.md)
 - **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes (01–23) covering *GoAgentNet*, *DeKAP*, *ISFR*, *AoIS*, *JNCA 2025 Security Survey*, *MetaCom*, *ResiGLC*, *Semantic Channel Theory*, *SPAT*, *ComVLA*, *ISC3*, *RQ-NAC*, *DA-AoM*, *ESC*, *Relay SemCom Security*, *Queue-Aware SemCom*, *LGSemCom*, *LLM-MHPSC*, *DuoMind*, *Embodied SemCom (ESC) Tutorial*, *ProSemComVLM*, *CAPS-TDPC*, and *GOSC Agentic Teams*.
 
 ---
