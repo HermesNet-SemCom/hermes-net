@@ -73,6 +73,7 @@ pub mod fec;
 pub mod fragment;
 pub mod observability;
 pub mod packet;
+pub mod policy;
 pub mod port;
 pub mod quantize;
 pub mod telemetry;
@@ -99,12 +100,19 @@ pub use fragment::{
     ReassemblyBuffer, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_MAX_INFLIGHT_BYTES,
     FRAGMENT_HEADER_LEN, MAX_FRAGMENTED_PAYLOAD_LEN, MAX_FRAGMENTS_PER_MESSAGE,
 };
-pub use observability::render_port_openmetrics;
+pub use observability::{
+    monotonic_now_us, monotonic_us_of, render_port_openmetrics, RecvStageTimestamps,
+    RingSendStageRecorder, SendStageHook, SendStageRecord,
+};
 pub use packet::{
     PacketHeader, SemanticPacket, SemanticPayload, CURRENT_VERSION, DTYPE_FP16, DTYPE_FP16_PREFIX,
     DTYPE_FP32, DTYPE_FP32_PREFIX, DTYPE_INT8, DTYPE_QINT8_SYM, FLAG_COMPRESSED,
     FLAG_CONTROL_PLANE, FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE,
     FLAG_TELEMETRY, HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
+};
+pub use policy::{
+    BurstPacingPolicy, DefaultRecoveryPolicy, FecDecisionContext, FecPolicy, PacingContext,
+    PacingPolicy, PortPolicies, RecoveryAction, RecoveryContext, RecoveryPolicy, StaticFecPolicy,
 };
 pub use port::{
     DeliveryMeta, FragmentPacingConfig, HermesPort, HermesPortConfig, HermesPortStatsSnapshot,
@@ -118,6 +126,7 @@ pub use quantize::{
 };
 pub use telemetry::{
     compute_link_advice, compute_link_advice_with_config, compute_multicast_link_advice,
-    LinkAdvice, LinkMetrics, QueueAwareAbrConfig, RecommendedQuantize, TelemetryFrame,
+    BurstLossEstimator, BurstLossSnapshot, LinkAdvice, LinkMetrics, QueueAwareAbrConfig,
+    RecommendedQuantize, TelemetryFrame, DEFAULT_BURST_DECAY, DEFAULT_BURST_REORDER_HORIZON,
     TELEMETRY_FRAME_LEN,
 };

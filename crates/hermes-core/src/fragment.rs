@@ -9,16 +9,19 @@
 //!   deadline elapses, zero-filling missing trailing dimensions rather than stalling on HOL loss.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{HermesError, HermesResult};
 use crate::fec::{rs_recover_data, FecParityHeader};
+use crate::observability::{monotonic_now_us, monotonic_us_of, RecvStageTimestamps};
 use crate::packet::{
     PacketHeader, SemanticPacket, SemanticPayload, FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY,
     FLAG_FRAGMENTED, MAX_DECOMPRESSED_PAYLOAD_LEN,
 };
+use crate::policy::{DefaultRecoveryPolicy, RecoveryAction, RecoveryContext, RecoveryPolicy};
 
 /// Size of the per-fragment metadata prefix placed inside the AEAD-encrypted body (`16` bytes).
 pub const FRAGMENT_HEADER_LEN: usize = 16;
@@ -31,15 +34,6 @@ pub const MAX_FRAGMENTED_PAYLOAD_LEN: usize = MAX_DECOMPRESSED_PAYLOAD_LEN;
 pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum single-datagram payload bytes before fragmentation kicks in (WAN MTU-safe).
 pub const DEFAULT_MAX_FRAGMENT_PAYLOAD: usize = 1200;
-
-#[inline]
-fn sanitize_ratio(ratio: f32, fallback: f32) -> f32 {
-    if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
-    } else {
-        fallback
-    }
-}
 
 /// Policy governing how fragmented semantic messages are delivered under packet loss.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -247,7 +241,12 @@ struct FecGroupState {
 const FRAG_MISSING: u32 = u32::MAX;
 
 struct InFlightMessage {
+    msg_id: u32,
     first_header: PacketHeader,
+    first_sequence_id: u64,
+    last_sequence_id: u64,
+    first_wire_rx_us: u64,
+    last_wire_rx_us: u64,
     frag_total: u16,
     received_count: u16,
     /// Compact per-fragment presence + byte-length table (`FRAG_MISSING` = absent; otherwise len).
@@ -359,9 +358,10 @@ impl InFlightMessage {
 }
 
 /// Per-peer bounded fragment reassembly table supporting complete, ISFR prefix-partial,
-/// progressive prefix refinement, and Prefix UEP-FEC erasure-recovered delivery.
+/// progressive prefix refinement, pluggable [`RecoveryPolicy`], and Prefix UEP-FEC recovery.
 pub struct ReassemblyBuffer {
     policy: DeliveryPolicy,
+    recovery_policy: Option<Arc<dyn RecoveryPolicy>>,
     max_inflight: usize,
     max_inflight_bytes: usize,
     inflight_bytes: usize,
@@ -376,6 +376,23 @@ impl ReassemblyBuffer {
         Self::with_byte_budget(policy, max_inflight, DEFAULT_MAX_INFLIGHT_BYTES)
     }
 
+    /// Creates a new bounded reassembly table with an optional custom [`RecoveryPolicy`].
+    pub fn with_recovery_policy(
+        policy: DeliveryPolicy,
+        recovery_policy: Option<Arc<dyn RecoveryPolicy>>,
+        max_inflight: usize,
+    ) -> Self {
+        Self {
+            policy,
+            recovery_policy,
+            max_inflight: max_inflight.max(8),
+            max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
+            inflight_bytes: 0,
+            newly_recovered_fec_fragments: 0,
+            inflight: HashMap::new(),
+        }
+    }
+
     /// Creates a new bounded reassembly table with explicit entry-count and aggregate byte limits.
     pub fn with_byte_budget(
         policy: DeliveryPolicy,
@@ -384,6 +401,7 @@ impl ReassemblyBuffer {
     ) -> Self {
         Self {
             policy,
+            recovery_policy: None,
             max_inflight: max_inflight.max(8),
             max_inflight_bytes: max_inflight_bytes.max(MAX_FRAGMENTED_PAYLOAD_LEN),
             inflight_bytes: 0,
@@ -434,7 +452,10 @@ impl ReassemblyBuffer {
         }
     }
 
-    fn finalize_if_complete(&mut self, msg_id: u32) -> HermesResult<Option<ReassembledPacket>> {
+    fn finalize_if_complete(
+        &mut self,
+        msg_id: u32,
+    ) -> HermesResult<Option<(ReassembledPacket, RecvStageTimestamps)>> {
         let is_complete = self
             .inflight
             .get(&msg_id)
@@ -446,77 +467,172 @@ impl ReassemblyBuffer {
         let completed = self.remove_inflight(msg_id).expect("present");
         let total_payload_bytes = completed.buffer.len();
         let payload = SemanticPayload::decode(Bytes::from(completed.buffer))?;
+        let reassemble_done_us = monotonic_now_us();
         let mut header = completed.first_header;
         // Strip internal wire-framing bits before handing the reassembled packet upstream.
         header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
-        Ok(Some(ReassembledPacket {
-            packet: SemanticPacket { header, payload },
-            received_fragments: completed.received_count,
-            total_fragments: completed.frag_total,
-            contiguous_prefix_fragments: completed.frag_total,
-            received_prefix_bytes: total_payload_bytes,
-            total_payload_bytes,
-            fec_recovered_fragments: completed.fec_recovered_fragments,
-            missing_fragment_indices: Vec::new(),
-            is_partial: false,
-        }))
+        let stages = RecvStageTimestamps {
+            first_sequence_id: completed.first_sequence_id,
+            last_sequence_id: completed.last_sequence_id,
+            msg_id: Some(completed.msg_id),
+            first_wire_rx_us: completed.first_wire_rx_us,
+            last_wire_rx_us: completed.last_wire_rx_us,
+            reassemble_done_us,
+            deliver_us: reassemble_done_us,
+        };
+        Ok(Some((
+            ReassembledPacket {
+                packet: SemanticPacket { header, payload },
+                received_fragments: completed.received_count,
+                total_fragments: completed.frag_total,
+                contiguous_prefix_fragments: completed.frag_total,
+                received_prefix_bytes: total_payload_bytes,
+                total_payload_bytes,
+                fec_recovered_fragments: completed.fec_recovered_fragments,
+                missing_fragment_indices: Vec::new(),
+                is_partial: false,
+            },
+            stages,
+        )))
     }
 
-    fn maybe_emit_progressive(&mut self, msg_id: u32) -> Option<ReassembledPacket> {
-        let DeliveryPolicy::ProgressivePrefix {
-            min_prefix_ratio,
-            step_ratio,
-            ..
-        } = self.policy
-        else {
+    fn evaluate_recovery(&self, ctx: &RecoveryContext) -> RecoveryAction {
+        if let Some(custom) = &self.recovery_policy {
+            let action = custom.decide_recovery(ctx);
+            if ctx.is_critical
+                && matches!(
+                    action,
+                    RecoveryAction::EmitPartialKeep | RecoveryAction::EmitPartialAndEvict
+                )
+            {
+                return if ctx.timed_out {
+                    RecoveryAction::DropEvict
+                } else {
+                    RecoveryAction::Wait
+                };
+            }
+            action
+        } else {
+            DefaultRecoveryPolicy(self.policy).decide_recovery(ctx)
+        }
+    }
+
+    fn maybe_emit_incremental(
+        &mut self,
+        msg_id: u32,
+        now: Instant,
+    ) -> Option<(ReassembledPacket, RecvStageTimestamps)> {
+        if self.recovery_policy.is_none()
+            && !matches!(self.policy, DeliveryPolicy::ProgressivePrefix { .. })
+        {
             return None;
+        }
+        let ctx = {
+            let entry = self.inflight.get(&msg_id)?;
+            let is_critical = (entry.first_header.flags & FLAG_CRITICAL_CONTROL) != 0;
+            let prefix_len = entry.contiguous_prefix_len();
+            RecoveryContext {
+                task_id: entry.first_header.task_id,
+                is_critical,
+                received_fragments: entry.received_count,
+                total_fragments: entry.frag_total,
+                contiguous_prefix_fragments: prefix_len,
+                fec_recovered_fragments: entry.fec_recovered_fragments,
+                last_emitted_prefix_fragments: entry.last_progressive_emitted_prefix,
+                elapsed: now.saturating_duration_since(entry.created_at),
+                timed_out: false,
+            }
         };
-        let entry = self.inflight.get_mut(&msg_id)?;
-        if (entry.first_header.flags & FLAG_CRITICAL_CONTROL) != 0 {
-            return None;
-        }
-        let prefix_len = entry.contiguous_prefix_len();
-        if prefix_len == 0 || prefix_len >= entry.frag_total {
-            return None;
-        }
-        if prefix_len <= entry.last_progressive_emitted_prefix {
-            return None;
-        }
-        let ratio = (prefix_len as f32) / (entry.frag_total as f32);
-        let min_r = sanitize_ratio(min_prefix_ratio, 1.0);
-        if ratio < min_r {
-            return None;
-        }
-        if entry.last_progressive_emitted_prefix > 0 {
-            let delta_ratio = ((prefix_len - entry.last_progressive_emitted_prefix) as f32)
-                / (entry.frag_total as f32);
-            let step_r = sanitize_ratio(step_ratio, 0.25);
-            if delta_ratio < step_r {
-                return None;
+
+        let action = self.evaluate_recovery(&ctx);
+        match action {
+            RecoveryAction::Wait => None,
+            RecoveryAction::DropEvict => {
+                let _ = self.remove_inflight(msg_id);
+                None
+            }
+            RecoveryAction::EmitPartialKeep => {
+                let entry = self.inflight.get_mut(&msg_id)?;
+                if ctx.is_critical || ctx.contiguous_prefix_fragments == 0 {
+                    return None;
+                }
+                let payload = match SemanticPayload::decode(Bytes::copy_from_slice(&entry.buffer)) {
+                    Ok(p @ SemanticPayload::LatentTensor { .. }) => p,
+                    _ => return None,
+                };
+                let prefix_len = ctx.contiguous_prefix_fragments;
+                entry.last_progressive_emitted_prefix = prefix_len;
+                let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
+                let total_payload_bytes = entry.buffer.len();
+                let missing_fragment_indices = entry.missing_indices();
+                let reassemble_done_us = monotonic_now_us();
+                let mut header = entry.first_header.clone();
+                header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
+                let stages = RecvStageTimestamps {
+                    first_sequence_id: entry.first_sequence_id,
+                    last_sequence_id: entry.last_sequence_id,
+                    msg_id: Some(entry.msg_id),
+                    first_wire_rx_us: entry.first_wire_rx_us,
+                    last_wire_rx_us: entry.last_wire_rx_us,
+                    reassemble_done_us,
+                    deliver_us: reassemble_done_us,
+                };
+                Some((
+                    ReassembledPacket {
+                        packet: SemanticPacket { header, payload },
+                        received_fragments: entry.received_count,
+                        total_fragments: entry.frag_total,
+                        contiguous_prefix_fragments: prefix_len,
+                        received_prefix_bytes,
+                        total_payload_bytes,
+                        fec_recovered_fragments: entry.fec_recovered_fragments,
+                        missing_fragment_indices,
+                        is_partial: true,
+                    },
+                    stages,
+                ))
+            }
+            RecoveryAction::EmitPartialAndEvict => {
+                let entry = self.remove_inflight(msg_id)?;
+                if ctx.is_critical || ctx.contiguous_prefix_fragments == 0 {
+                    return None;
+                }
+                let prefix_len = ctx.contiguous_prefix_fragments;
+                let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
+                let total_payload_bytes = entry.buffer.len();
+                let missing_fragment_indices = entry.missing_indices();
+                let payload = match SemanticPayload::decode(Bytes::from(entry.buffer)) {
+                    Ok(p @ SemanticPayload::LatentTensor { .. }) => p,
+                    _ => return None,
+                };
+                let reassemble_done_us = monotonic_now_us();
+                let mut header = entry.first_header;
+                header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
+                let stages = RecvStageTimestamps {
+                    first_sequence_id: entry.first_sequence_id,
+                    last_sequence_id: entry.last_sequence_id,
+                    msg_id: Some(entry.msg_id),
+                    first_wire_rx_us: entry.first_wire_rx_us,
+                    last_wire_rx_us: entry.last_wire_rx_us,
+                    reassemble_done_us,
+                    deliver_us: reassemble_done_us,
+                };
+                Some((
+                    ReassembledPacket {
+                        packet: SemanticPacket { header, payload },
+                        received_fragments: entry.received_count,
+                        total_fragments: entry.frag_total,
+                        contiguous_prefix_fragments: prefix_len,
+                        received_prefix_bytes,
+                        total_payload_bytes,
+                        fec_recovered_fragments: entry.fec_recovered_fragments,
+                        missing_fragment_indices,
+                        is_partial: true,
+                    },
+                    stages,
+                ))
             }
         }
-
-        let payload = match SemanticPayload::decode(Bytes::copy_from_slice(&entry.buffer)) {
-            Ok(p @ SemanticPayload::LatentTensor { .. }) => p,
-            _ => return None,
-        };
-        entry.last_progressive_emitted_prefix = prefix_len;
-        let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
-        let total_payload_bytes = entry.buffer.len();
-        let missing_fragment_indices = entry.missing_indices();
-        let mut header = entry.first_header.clone();
-        header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
-        Some(ReassembledPacket {
-            packet: SemanticPacket { header, payload },
-            received_fragments: entry.received_count,
-            total_fragments: entry.frag_total,
-            contiguous_prefix_fragments: prefix_len,
-            received_prefix_bytes,
-            total_payload_bytes,
-            fec_recovered_fragments: entry.fec_recovered_fragments,
-            missing_fragment_indices,
-            is_partial: true,
-        })
     }
 
     /// Inserts an authenticated, decrypted data fragment into the reassembly table.
@@ -529,6 +645,18 @@ impl ReassemblyBuffer {
         frag_body: Bytes,
         now: Instant,
     ) -> HermesResult<Option<ReassembledPacket>> {
+        self.insert_with_stages(wire_header, frag_body, now, monotonic_us_of(now))
+            .map(|opt| opt.map(|(pkt, _)| pkt))
+    }
+
+    /// Internal variant of [`Self::insert`] preserving unified monotonic microsecond stage timestamps.
+    pub(crate) fn insert_with_stages(
+        &mut self,
+        wire_header: &PacketHeader,
+        frag_body: Bytes,
+        now: Instant,
+        wire_rx_us: u64,
+    ) -> HermesResult<Option<(ReassembledPacket, RecvStageTimestamps)>> {
         let (fh, chunk) = FragmentHeader::decode_chunk(frag_body)?;
         let total_len = fh.total_payload_len as usize;
 
@@ -536,7 +664,12 @@ impl ReassemblyBuffer {
         let is_new = !self.inflight.contains_key(&fh.msg_id);
 
         let entry = self.inflight.entry(fh.msg_id).or_insert_with(|| InFlightMessage {
+            msg_id: fh.msg_id,
             first_header: wire_header.clone(),
+            first_sequence_id: wire_header.sequence_id,
+            last_sequence_id: wire_header.sequence_id,
+            first_wire_rx_us: wire_rx_us,
+            last_wire_rx_us: wire_rx_us,
             frag_total: fh.frag_total,
             received_count: 0,
             frag_slots: vec![FRAG_MISSING; fh.frag_total as usize],
@@ -558,6 +691,9 @@ impl ReassemblyBuffer {
             )));
         }
 
+        entry.last_sequence_id = wire_header.sequence_id;
+        entry.last_wire_rx_us = wire_rx_us;
+
         let idx = fh.frag_idx as usize;
         if !entry.is_present(idx) {
             let start = fh.frag_offset as usize;
@@ -575,7 +711,7 @@ impl ReassemblyBuffer {
         if let Some(complete) = self.finalize_if_complete(fh.msg_id)? {
             return Ok(Some(complete));
         }
-        Ok(self.maybe_emit_progressive(fh.msg_id))
+        Ok(self.maybe_emit_incremental(fh.msg_id, now))
     }
 
     /// Inserts an authenticated, decrypted `FLAG_FEC_PARITY` Reed-Solomon shard into the
@@ -586,6 +722,18 @@ impl ReassemblyBuffer {
         parity_body: Bytes,
         now: Instant,
     ) -> HermesResult<Option<ReassembledPacket>> {
+        self.insert_fec_parity_with_stages(wire_header, parity_body, now, monotonic_us_of(now))
+            .map(|opt| opt.map(|(pkt, _)| pkt))
+    }
+
+    /// Internal variant of [`Self::insert_fec_parity`] preserving monotonic stage timestamps.
+    pub(crate) fn insert_fec_parity_with_stages(
+        &mut self,
+        wire_header: &PacketHeader,
+        parity_body: Bytes,
+        now: Instant,
+        wire_rx_us: u64,
+    ) -> HermesResult<Option<(ReassembledPacket, RecvStageTimestamps)>> {
         let (ph, shard) = FecParityHeader::decode_shard(parity_body)?;
         let total_len = ph.total_payload_len as usize;
         let chunk_size = shard.len();
@@ -594,7 +742,12 @@ impl ReassemblyBuffer {
         let is_new = !self.inflight.contains_key(&ph.msg_id);
 
         let entry = self.inflight.entry(ph.msg_id).or_insert_with(|| InFlightMessage {
+            msg_id: ph.msg_id,
             first_header: wire_header.clone(),
+            first_sequence_id: wire_header.sequence_id,
+            last_sequence_id: wire_header.sequence_id,
+            first_wire_rx_us: wire_rx_us,
+            last_wire_rx_us: wire_rx_us,
             frag_total: ph.frag_total,
             received_count: 0,
             frag_slots: vec![FRAG_MISSING; ph.frag_total as usize],
@@ -614,6 +767,9 @@ impl ReassemblyBuffer {
                 ph.msg_id
             )));
         }
+
+        entry.last_sequence_id = wire_header.sequence_id;
+        entry.last_wire_rx_us = wire_rx_us;
 
         let k = ph.protected_data_shards as usize;
         // If protected prefix is already completely received, no parity work is needed.
@@ -652,13 +808,24 @@ impl ReassemblyBuffer {
         if let Some(complete) = self.finalize_if_complete(ph.msg_id)? {
             return Ok(Some(complete));
         }
-        Ok(self.maybe_emit_progressive(ph.msg_id))
+        Ok(self.maybe_emit_incremental(ph.msg_id, now))
     }
 
-    /// Expires timed-out incomplete messages. Under [`DeliveryPolicy::PrefixPartial`], non-critical
-    /// `LatentTensor` messages whose leading contiguous prefix meets `min_prefix_ratio` are
-    /// delivered with missing trailing bytes zero-filled instead of discarded.
+    /// Expires timed-out incomplete messages. Under [`DeliveryPolicy::PrefixPartial`] or a custom
+    /// [`RecoveryPolicy`], non-critical `LatentTensor` messages whose leading contiguous prefix
+    /// meets the recovery policy are delivered with missing trailing bytes zero-filled.
     pub fn flush_expired(&mut self, now: Instant) -> Vec<ReassembledPacket> {
+        self.flush_expired_with_stages(now)
+            .into_iter()
+            .map(|(pkt, _)| pkt)
+            .collect()
+    }
+
+    /// Internal variant of [`Self::flush_expired`] preserving unified monotonic stage timestamps.
+    pub(crate) fn flush_expired_with_stages(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(ReassembledPacket, RecvStageTimestamps)> {
         if self.inflight.is_empty() {
             return Vec::new();
         }
@@ -685,38 +852,47 @@ impl ReassemblyBuffer {
                 continue;
             };
             let is_critical = (entry.first_header.flags & FLAG_CRITICAL_CONTROL) != 0;
-            if is_critical {
-                continue;
-            }
-
-            let min_prefix_ratio = match self.policy {
-                DeliveryPolicy::PrefixPartial {
-                    min_prefix_ratio, ..
-                }
-                | DeliveryPolicy::ProgressivePrefix {
-                    min_prefix_ratio, ..
-                } => Some(sanitize_ratio(min_prefix_ratio, 1.0)),
-                DeliveryPolicy::CompleteOnly { .. } => None,
+            let prefix_len = entry.contiguous_prefix_len();
+            let ctx = RecoveryContext {
+                task_id: entry.first_header.task_id,
+                is_critical,
+                received_fragments: entry.received_count,
+                total_fragments: entry.frag_total,
+                contiguous_prefix_fragments: prefix_len,
+                fec_recovered_fragments: entry.fec_recovered_fragments,
+                last_emitted_prefix_fragments: entry.last_progressive_emitted_prefix,
+                elapsed: now.saturating_duration_since(entry.created_at),
+                timed_out: true,
             };
-
-            if let Some(min_prefix_ratio) = min_prefix_ratio {
-                let prefix_len = entry.contiguous_prefix_len();
-                let ratio = (prefix_len as f32) / (entry.frag_total as f32);
-                if prefix_len >= 1
-                    && prefix_len > entry.last_progressive_emitted_prefix
-                    && ratio >= min_prefix_ratio
+            let action = self.evaluate_recovery(&ctx);
+            if matches!(
+                action,
+                RecoveryAction::EmitPartialAndEvict | RecoveryAction::EmitPartialKeep
+            ) && !is_critical
+                && prefix_len >= 1
+            {
+                let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
+                let total_payload_bytes = entry.buffer.len();
+                let missing_fragment_indices = entry.missing_indices();
+                // Attempt decoding the buffer (leading fragment 0 contains the 14-byte
+                // LatentTensor header; missing trailing fragments remain zero-filled).
+                if let Ok(payload @ SemanticPayload::LatentTensor { .. }) =
+                    SemanticPayload::decode(Bytes::from(entry.buffer))
                 {
-                    let received_prefix_bytes = entry.contiguous_prefix_bytes(prefix_len);
-                    let total_payload_bytes = entry.buffer.len();
-                    let missing_fragment_indices = entry.missing_indices();
-                    // Attempt decoding the buffer (leading fragment 0 contains the 14-byte
-                    // LatentTensor header; missing trailing fragments remain zero-filled).
-                    if let Ok(payload @ SemanticPayload::LatentTensor { .. }) =
-                        SemanticPayload::decode(Bytes::from(entry.buffer))
-                    {
-                        let mut header = entry.first_header;
-                        header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
-                        delivered.push(ReassembledPacket {
+                    let reassemble_done_us = monotonic_now_us();
+                    let mut header = entry.first_header;
+                    header.flags &= !(FLAG_FRAGMENTED | FLAG_FEC_PARITY);
+                    let stages = RecvStageTimestamps {
+                        first_sequence_id: entry.first_sequence_id,
+                        last_sequence_id: entry.last_sequence_id,
+                        msg_id: Some(entry.msg_id),
+                        first_wire_rx_us: entry.first_wire_rx_us,
+                        last_wire_rx_us: entry.last_wire_rx_us,
+                        reassemble_done_us,
+                        deliver_us: reassemble_done_us,
+                    };
+                    delivered.push((
+                        ReassembledPacket {
                             packet: SemanticPacket { header, payload },
                             received_fragments: entry.received_count,
                             total_fragments: entry.frag_total,
@@ -726,8 +902,9 @@ impl ReassemblyBuffer {
                             fec_recovered_fragments: entry.fec_recovered_fragments,
                             missing_fragment_indices,
                             is_partial: true,
-                        });
-                    }
+                        },
+                        stages,
+                    ));
                 }
             }
         }

@@ -9,7 +9,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Hermes-Net Contributors"]
@@ -45,9 +45,9 @@ pyo3 = { version = "0.22", features = ["abi3-py39"] }
 numpy = "0.22"
 
 # Workspace internal crates (version pinned for crates.io publishing readiness)
-hermes-net-core = { version = "1.0.0", path = "crates/hermes-core" }
-hermes-net-guard = { version = "1.0.0", path = "crates/hermes-guard" }
-hermes-net-transport = { version = "1.0.0", path = "crates/hermes-transport" }
+hermes-net-core = { version = "1.1.0", path = "crates/hermes-core" }
+hermes-net-guard = { version = "1.1.0", path = "crates/hermes-guard" }
+hermes-net-transport = { version = "1.1.0", path = "crates/hermes-transport" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

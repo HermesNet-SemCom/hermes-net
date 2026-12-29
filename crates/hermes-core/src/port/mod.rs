@@ -33,9 +33,11 @@ use crate::control::{ControlMessage, MAX_OPAQUE_CONTROL_PAYLOAD};
 use crate::error::{HermesError, HermesResult};
 use crate::fec::FecConfig;
 use crate::fragment::{DeliveryPolicy, ReassembledPacket, DEFAULT_MAX_FRAGMENT_PAYLOAD};
+use crate::observability::{monotonic_now_us, RecvStageTimestamps};
 use crate::packet::{
     SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_CRITICAL_CONTROL,
 };
+use crate::policy::PortPolicies;
 use crate::port::driver::PortDriver;
 use crate::telemetry::{
     compute_link_advice_with_config, compute_multicast_link_advice, LinkAdvice, LinkMetrics,
@@ -228,11 +230,19 @@ pub struct DeliveryMeta {
     pub fec_recovered_fragments: u16,
     /// Sorted indices of fragments missing at delivery time (empty when complete).
     pub missing_fragment_indices: Vec<u16>,
+    /// Unified monotonic microsecond receive-side stage timestamps (`wire_rx -> reassemble -> deliver`)
+    /// and wire sequence correlation metadata.
+    pub stages: RecvStageTimestamps,
 }
 
 impl DeliveryMeta {
     /// Creates metadata for a complete, single-datagram (non-fragmented) packet.
     pub fn complete_single(payload_bytes: usize) -> Self {
+        Self::complete_single_with_stages(payload_bytes, RecvStageTimestamps::default())
+    }
+
+    /// Creates metadata for a complete single-datagram packet with explicit stage timestamps.
+    pub fn complete_single_with_stages(payload_bytes: usize, stages: RecvStageTimestamps) -> Self {
         Self {
             is_partial: false,
             received_prefix_bytes: payload_bytes,
@@ -242,6 +252,7 @@ impl DeliveryMeta {
             contiguous_prefix_fragments: 1,
             fec_recovered_fragments: 0,
             missing_fragment_indices: Vec::new(),
+            stages,
         }
     }
 
@@ -256,6 +267,7 @@ impl DeliveryMeta {
             contiguous_prefix_fragments: r.contiguous_prefix_fragments,
             fec_recovered_fragments: r.fec_recovered_fragments,
             missing_fragment_indices: r.missing_fragment_indices.clone(),
+            stages: RecvStageTimestamps::default(),
         }
     }
 
@@ -282,6 +294,14 @@ impl ReceivedPacket {
     /// Moves a [`ReassembledPacket`] into a [`ReceivedPacket`] without cloning
     /// `missing_fragment_indices`.
     pub fn from_reassembled(r: ReassembledPacket) -> Self {
+        Self::from_reassembled_with_stages(r, RecvStageTimestamps::default())
+    }
+
+    /// Moves a [`ReassembledPacket`] into a [`ReceivedPacket`] with explicit receive stage timestamps.
+    pub fn from_reassembled_with_stages(
+        r: ReassembledPacket,
+        stages: RecvStageTimestamps,
+    ) -> Self {
         Self {
             packet: r.packet,
             meta: DeliveryMeta {
@@ -293,6 +313,7 @@ impl ReceivedPacket {
                 contiguous_prefix_fragments: r.contiguous_prefix_fragments,
                 fec_recovered_fragments: r.fec_recovered_fragments,
                 missing_fragment_indices: r.missing_fragment_indices,
+                stages,
             },
         }
     }
@@ -810,6 +831,7 @@ pub(super) struct OutboundRequest {
     pub(super) flags: u8,
     pub(super) priority: u8,
     pub(super) deadline: Option<Instant>,
+    pub(super) enqueue_us: u64,
     pub(super) payload: SemanticPayload,
 }
 
@@ -1246,6 +1268,7 @@ impl HermesSender {
             flags,
             priority: options.priority,
             deadline: options.deadline,
+            enqueue_us: monotonic_now_us(),
             payload,
         };
         self.cmd_tx
@@ -1288,6 +1311,17 @@ impl HermesPort {
         let transport =
             UdpTransport::bind_with_buffers(listen_addr, recv_buf_bytes, send_buf_bytes).await?;
         Self::spawn(transport, config)
+    }
+
+    /// Convenience constructor binding an asynchronous [`UdpTransport`] with pluggable
+    /// [`PortPolicies`] (`FecPolicy`, `PacingPolicy`, `RecoveryPolicy`, `SendStageHook`).
+    pub async fn bind_udp_with_policies(
+        listen_addr: &str,
+        config: HermesPortConfig,
+        policies: PortPolicies,
+    ) -> HermesResult<Self> {
+        let transport = UdpTransport::bind(listen_addr).await?;
+        Self::spawn_with_policies(transport, config, policies)
     }
 
     /// Convenience constructor binding a low-latency co-located Unix Domain Datagram socket
@@ -1371,8 +1405,18 @@ impl HermesPort {
         Self::spawn(transport?, config)
     }
 
-    /// Spawns a [`HermesPort`] over any hot-pluggable [`Transport`] driver.
+    /// Spawns a [`HermesPort`] over any hot-pluggable [`Transport`] driver with default policies.
     pub fn spawn<T: Transport>(transport: T, config: HermesPortConfig) -> HermesResult<Self> {
+        Self::spawn_with_policies(transport, config, PortPolicies::default())
+    }
+
+    /// Spawns a [`HermesPort`] over any hot-pluggable [`Transport`] driver with custom pluggable
+    /// [`PortPolicies`] (`FecPolicy`, `PacingPolicy`, `RecoveryPolicy`, `SendStageHook`).
+    pub fn spawn_with_policies<T: Transport>(
+        transport: T,
+        config: HermesPortConfig,
+        policies: PortPolicies,
+    ) -> HermesResult<Self> {
         let local_addr = transport.local_addr()?;
         let node_id = config.identity.node_id();
         let task_id = config.task_id;
@@ -1393,6 +1437,7 @@ impl HermesPort {
             transport,
             local_addr.clone(),
             config,
+            policies,
             cmd_rx,
             inbound_tx,
             control_tx,

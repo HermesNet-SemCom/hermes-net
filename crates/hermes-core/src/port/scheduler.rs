@@ -344,6 +344,7 @@ mod tests {
             flags: if critical { FLAG_CRITICAL_CONTROL } else { 0 },
             priority,
             deadline: None,
+            enqueue_us: 0,
             payload: SemanticPayload::DiscreteTokens(vec![val]),
         }
     }

@@ -1,4 +1,4 @@
-# Hermes-Net (`v1.0.0`)
+# Hermes-Net (`v1.1.0`)
 
 [![Crates.io](https://img.shields.io/crates/v/hermes-net.svg)](https://crates.io/crates/hermes-net)
 [![docs.rs](https://docs.rs/hermes-net/badge.svg)](https://docs.rs/hermes-net)
@@ -61,17 +61,17 @@ Hermes-Net bridges frontier semantic communication research into clean, low-over
 
 ```text
 hermes-net/
-├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v1.0.0; MSRV 1.88; `[workspace.lints]`; optional `quic` & `serde`)
-├── CHANGELOG.md                # Full Keep-a-Changelog release history (v0.1.0 – v1.0.0)
+├── Cargo.toml                  # Workspace manifest & facade crate (`hermes-net` v1.1.0; MSRV 1.88; `[workspace.lints]`; optional `quic` & `serde`)
+├── CHANGELOG.md                # Full Keep-a-Changelog release history (v0.1.0 – v1.1.0)
 ├── CONTRIBUTING.md             # Contributor architecture & local verification checklist
 ├── SECURITY.md                 # Security policy, threat-model summary & vulnerability disclosure
 ├── deny.toml                   # `cargo-deny` supply-chain, license & RustSec advisory policy
 ├── rustfmt.toml                # Canonical Rust formatting configuration
 ├── crates/
 │   ├── hermes-guard/           # Ed25519 identity, X25519+HKDF handshake, SemanticProfile alignment, AEAD, ReplayFilter
-│   ├── hermes-transport/       # `Transport`, `UdpTransport`, `MultiPathTransport`, `RelayServer`/`RelayTransport`, `ShmTransport`, `UnixDatagramTransport`, `LocalBus`, optional `QuicTransport`, `ChannelSimTransport`
-│   ├── hermes-core/            # `packet`, `control` (`EndpointOffer`/`DirectProbe`), `observability` (OpenMetrics), `quantize`, `fec`, `fragment` (`ProgressivePrefix`), `aois`, `telemetry`, `discovery`, `port` (deadline TTL scheduler)
-│   ├── hermes-py/              # PyO3 + pure-Rust DLPack C ABI (`DlpackTensor`, `PyHermesPort`, `PyRelayServer`, `PyPeerEventStream`) + `SemanticAgentBus` + `torch_bridge.py` (CPU/CUDA/MPS)
+│   ├── hermes-transport/       # `Transport`, `UdpTransport`, `MultiPathTransport`, `RelayServer`/`RelayTransport`, `ShmTransport`, `UnixDatagramTransport`, `LocalBus`, optional `QuicTransport`, `ChannelSimTransport` & `ExogenousChannelTransport` (Markov self-check + exogenous time-indexed replay)
+│   ├── hermes-core/            # `packet`, `control` (`EndpointOffer`/`DirectProbe`), `observability` (OpenMetrics + monotonic stage timestamps & `SendStageHook`), `policy` (pluggable `FecPolicy`/`PacingPolicy`/`RecoveryPolicy`), `quantize`, `fec`, `fragment` (`ProgressivePrefix`), `aois`, `telemetry` (`BurstLossEstimator` + `min_rtt` queueing delay), `discovery`, `port`
+│   ├── hermes-py/              # PyO3 + pure-Rust DLPack C ABI (`DlpackTensor`, `PyHermesPort`, `PyRelayServer`, `PyPeerEventStream`, stage recorders) + `SemanticAgentBus` + `torch_bridge.py` (CPU/CUDA/MPS)
 │   └── hermes-cli/             # Standalone operations CLI (`relay` + zero-dep HTTP `/metrics`, `discover`, `bench`)
 ├── examples/
 │   ├── hermes_bench.rs                     # v0.6.0 Hermes-Bench: Hermes-Net vs. TCP-ARQ (HOL) vs. Raw UDP across EP1/EP2/EP3

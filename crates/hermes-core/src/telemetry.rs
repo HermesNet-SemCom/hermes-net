@@ -30,6 +30,249 @@ use crate::error::{HermesError, HermesResult};
 /// Fixed big-endian wire length in bytes of a decrypted [`TelemetryFrame`].
 pub const TELEMETRY_FRAME_LEN: usize = 24;
 
+/// BBR-style windowed baseline horizon (milliseconds) before refreshing `min_rtt_ms`.
+const MIN_RTT_WINDOW_MS: u64 = 10_000;
+
+/// Default packet reordering tolerance horizon for [`BurstLossEstimator`] before committing a
+/// sequence slot as erased.
+pub const DEFAULT_BURST_REORDER_HORIZON: u8 = 8;
+
+/// Default exponential forgetting factor per observed sequence slot in [`BurstLossEstimator`].
+pub const DEFAULT_BURST_DECAY: f64 = 0.995;
+
+/// Online burst-loss & temporal correlation snapshot produced by [`BurstLossEstimator`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct BurstLossSnapshot {
+    /// Observed marginal packet loss rate $\hat{p}_{\text{loss}} \in [0, 1]$.
+    pub loss_rate: f32,
+    /// Conditional burst-continuation probability $\hat{p}_{B \mid B} = P(X_{t+1}=1 \mid X_t=1)$.
+    pub p_bad_given_bad: f32,
+    /// Conditional loss-entry probability $\hat{p}_{B \mid G} = P(X_{t+1}=1 \mid X_t=0)$.
+    pub p_bad_given_good: f32,
+    /// Online estimated mean consecutive loss burst length $\hat{L}_{\text{burst}}$.
+    pub mean_burst_len: f32,
+    /// Online lag-1 loss autocorrelation $\hat{\rho}_1 = \hat{p}_{B \mid B} - \hat{p}_{B \mid G} \in [-1, 1]$.
+    pub lag1_autocorr: f32,
+    /// Longest consecutive loss burst length observed since creation/reset.
+    pub max_burst_len: u32,
+    /// Total committed packet sequence slots observed.
+    pub observed_packets: u64,
+}
+
+/// Online reorder-tolerant estimator of correlated burst packet loss.
+///
+/// Distinguishes i.i.d. random erasures ($\hat{\rho}_1 \approx 0, \hat{p}_{B\mid B} \approx \hat{p}_{\text{loss}}$)
+/// from correlated wireless bursts ($\hat{\rho}_1 \gg 0, \hat{p}_{B\mid B} \gg \hat{p}_{\text{loss}}$),
+/// enabling RS-FEC and ABR policies to react to burst structure rather than average loss alone.
+#[derive(Debug, Clone)]
+pub struct BurstLossEstimator {
+    reorder_horizon: u8,
+    decay: f64,
+    initialized: bool,
+    highest_seq: u64,
+    next_commit_seq: u64,
+    bitmap: u64,
+    has_prev: bool,
+    prev_lost: bool,
+    n00: f64,
+    n01: f64,
+    n10: f64,
+    n11: f64,
+    current_burst: u32,
+    max_burst_len: u32,
+    observed_packets: u64,
+    observed_losses: u64,
+}
+
+impl Default for BurstLossEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BurstLossEstimator {
+    /// Creates an online [`BurstLossEstimator`] with default reorder tolerance (`8` packets) and
+    /// exponential forgetting factor (`0.995`).
+    pub fn new() -> Self {
+        Self::with_config(DEFAULT_BURST_REORDER_HORIZON, DEFAULT_BURST_DECAY)
+    }
+
+    /// Creates an online [`BurstLossEstimator`] with explicit `reorder_horizon` (`0..=48`) and
+    /// per-slot exponential decay factor `decay` in `(0.5, 1.0]`.
+    pub fn with_config(reorder_horizon: u8, decay: f64) -> Self {
+        Self {
+            reorder_horizon: reorder_horizon.min(48),
+            decay: if decay.is_finite() {
+                decay.clamp(0.5, 1.0)
+            } else {
+                DEFAULT_BURST_DECAY
+            },
+            initialized: false,
+            highest_seq: 0,
+            next_commit_seq: 0,
+            bitmap: 0,
+            has_prev: false,
+            prev_lost: false,
+            n00: 0.0,
+            n01: 0.0,
+            n10: 0.0,
+            n11: 0.0,
+            current_burst: 0,
+            max_burst_len: 0,
+            observed_packets: 0,
+            observed_losses: 0,
+        }
+    }
+
+    /// Directly incorporates one ordered slot outcome (`lost == true` means erased).
+    pub fn record_outcome(&mut self, lost: bool) {
+        self.observed_packets = self.observed_packets.saturating_add(1);
+        if lost {
+            self.observed_losses = self.observed_losses.saturating_add(1);
+            self.current_burst = self.current_burst.saturating_add(1);
+            if self.current_burst > self.max_burst_len {
+                self.max_burst_len = self.current_burst;
+            }
+        } else {
+            self.current_burst = 0;
+        }
+
+        if self.has_prev {
+            if self.decay < 1.0 {
+                self.n00 *= self.decay;
+                self.n01 *= self.decay;
+                self.n10 *= self.decay;
+                self.n11 *= self.decay;
+            }
+            match (self.prev_lost, lost) {
+                (false, false) => self.n00 += 1.0,
+                (false, true) => self.n01 += 1.0,
+                (true, false) => self.n10 += 1.0,
+                (true, true) => self.n11 += 1.0,
+            }
+        }
+        self.prev_lost = lost;
+        self.has_prev = true;
+    }
+
+    /// Incorporates an authenticated monotonic inbound wire sequence number, tolerating packet
+    /// reordering up to `reorder_horizon` slots before declaring an unreceived sequence lost.
+    pub fn record_seq(&mut self, seq: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.next_commit_seq = seq;
+            self.bitmap = 1;
+            return;
+        }
+
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            let horizon = u64::from(self.reorder_horizon);
+            if shift >= 64 {
+                // Commit all buffered slots in the old window first.
+                while self.next_commit_seq <= self.highest_seq {
+                    let offset = self.highest_seq - self.next_commit_seq;
+                    let received = offset < 64 && ((self.bitmap >> offset) & 1) == 1;
+                    self.record_outcome(!received);
+                    self.next_commit_seq += 1;
+                }
+                // Fill the unreceived gap up to `seq - horizon` (bounded to protect CPU on huge jumps).
+                let target_commit = seq.saturating_sub(horizon);
+                let gap = target_commit.saturating_sub(self.next_commit_seq).min(1024);
+                for _ in 0..gap {
+                    self.record_outcome(true);
+                }
+                self.highest_seq = seq;
+                self.next_commit_seq = target_commit;
+                self.bitmap = 1;
+            } else {
+                self.highest_seq = seq;
+                self.bitmap = (self.bitmap << shift) | 1;
+                let commit_limit = self.highest_seq.saturating_sub(horizon);
+                while self.next_commit_seq < commit_limit {
+                    let offset = self.highest_seq - self.next_commit_seq;
+                    let received = offset < 64 && ((self.bitmap >> offset) & 1) == 1;
+                    self.record_outcome(!received);
+                    self.next_commit_seq += 1;
+                }
+            }
+        } else if seq >= self.next_commit_seq {
+            let offset = self.highest_seq - seq;
+            if offset < 64 {
+                self.bitmap |= 1u64 << offset;
+            }
+        }
+    }
+
+    /// Commits all remaining buffered sequence slots up to `highest_seq` (useful at stream end or
+    /// in offline unit tests).
+    pub fn flush_horizon(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        while self.next_commit_seq <= self.highest_seq {
+            let offset = self.highest_seq - self.next_commit_seq;
+            let received = offset < 64 && ((self.bitmap >> offset) & 1) == 1;
+            self.record_outcome(!received);
+            self.next_commit_seq += 1;
+        }
+    }
+
+    /// Computes a [`BurstLossSnapshot`] from the currently committed transition counts.
+    pub fn snapshot(&self) -> BurstLossSnapshot {
+        let total_trans = self.n00 + self.n01 + self.n10 + self.n11;
+        let from_good = self.n00 + self.n01;
+        let from_bad = self.n10 + self.n11;
+
+        let p_bb = if from_bad > 1e-9 {
+            (self.n11 / from_bad).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p_bg = if from_good > 1e-9 {
+            (self.n01 / from_good).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let loss_rate = if total_trans > 1e-9 {
+            ((self.n01 + self.n11) / total_trans).clamp(0.0, 1.0)
+        } else if self.observed_packets > 0 {
+            (self.observed_losses as f64 / self.observed_packets as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mean_burst_len = if from_bad > 1e-9 {
+            if p_bb >= 0.999 {
+                self.max_burst_len.max(1) as f64
+            } else {
+                1.0 / (1.0 - p_bb)
+            }
+        } else if self.observed_losses > 0 {
+            self.max_burst_len.max(1) as f64
+        } else {
+            0.0
+        };
+        let lag1_autocorr = if from_bad > 1e-9 && from_good > 1e-9 {
+            (p_bb - p_bg).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        BurstLossSnapshot {
+            loss_rate: loss_rate as f32,
+            p_bad_given_bad: p_bb as f32,
+            p_bad_given_good: p_bg as f32,
+            mean_burst_len: mean_burst_len as f32,
+            lag1_autocorr: lag1_autocorr as f32,
+            max_burst_len: self.max_burst_len,
+            observed_packets: self.observed_packets,
+        }
+    }
+}
+
 /// Compact 24-byte big-endian control frame carried inside AEAD-encrypted `FLAG_TELEMETRY` packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetryFrame {
@@ -99,10 +342,21 @@ pub struct LinkMetrics {
     pub peer_node_id: [u8; 32],
     /// Smoothed round-trip time in milliseconds (EWMA).
     pub srtt_ms: f32,
+    /// Windowed minimum observed RTT baseline in milliseconds (propagation floor estimate).
+    pub min_rtt_ms: f32,
+    /// Estimated queueing delay in milliseconds (`(srtt_ms - min_rtt_ms).max(0.0)`).
+    pub queueing_delay_ms: f32,
     /// Smoothed round-trip jitter in milliseconds (EWMA absolute deviation).
     pub jitter_ms: f32,
     /// Peer-reported inbound packet loss fraction (`0.0..=1.0`).
     pub loss_rate: f32,
+    /// Online estimated mean consecutive loss burst length on inbound traffic from this peer.
+    pub rx_mean_burst_len: f32,
+    /// Online estimated conditional burst continuation probability $\hat{p}_{B\mid B} \in [0, 1]$
+    /// on inbound traffic from this peer.
+    pub rx_burst_continuation_prob: f32,
+    /// Online estimated lag-1 loss autocorrelation $\hat{\rho}_1 \in [-1, 1]$ on inbound traffic.
+    pub rx_lag1_autocorr: f32,
     /// Current number of outbound messages waiting in the local scheduler.
     pub outbound_backlog: usize,
     /// Total number of authenticated telemetry echo samples incorporated so far.
@@ -123,11 +377,34 @@ impl LinkMetrics {
         Self {
             peer_node_id,
             srtt_ms,
+            min_rtt_ms: srtt_ms,
+            queueing_delay_ms: 0.0,
             jitter_ms,
             loss_rate,
+            rx_mean_burst_len: 0.0,
+            rx_burst_continuation_prob: 0.0,
+            rx_lag1_autocorr: 0.0,
             outbound_backlog,
             samples,
         }
+    }
+
+    /// Enriches a [`LinkMetrics`] snapshot with `min_rtt_ms` baseline and online burst-loss
+    /// telemetry (useful for offline FEC/ABR policy evaluation).
+    #[inline]
+    pub fn with_queue_and_burst(
+        mut self,
+        min_rtt_ms: f32,
+        rx_mean_burst_len: f32,
+        rx_burst_continuation_prob: f32,
+        rx_lag1_autocorr: f32,
+    ) -> Self {
+        self.min_rtt_ms = min_rtt_ms.max(0.0);
+        self.queueing_delay_ms = (self.srtt_ms - self.min_rtt_ms).max(0.0);
+        self.rx_mean_burst_len = rx_mean_burst_len.max(0.0);
+        self.rx_burst_continuation_prob = rx_burst_continuation_prob.clamp(0.0, 1.0);
+        self.rx_lag1_autocorr = rx_lag1_autocorr.clamp(-1.0, 1.0);
+        self
     }
 }
 
@@ -320,18 +597,21 @@ pub fn compute_multicast_link_advice(
     Some(*chosen)
 }
 
-/// Per-peer passive sequence-loss & active EWMA RTT tracker owned by `PortDriver`.
+/// Per-peer passive sequence-loss, online burst-loss & active EWMA/min-RTT tracker owned by `PortDriver`.
 #[derive(Debug, Default)]
 pub(crate) struct PeerTelemetryTracker {
-    // Passive inbound sequence tracking (measuring peer -> local link loss).
+    // Passive inbound sequence tracking (measuring peer -> local link loss & burst structure).
     rx_window_base_seq: Option<u64>,
     rx_highest_seq: u64,
     rx_window_received: u64,
     last_rx_loss_ppm: u32,
+    burst_estimator: BurstLossEstimator,
 
-    // Active probe / echo state (measuring local <-> peer RTT and local -> peer loss).
+    // Active probe / echo state (measuring local <-> peer RTT, queueing delay, and local -> peer loss).
     next_probe_id: u32,
     srtt_ms: f32,
+    min_rtt_ms: f32,
+    min_rtt_updated_ms: u64,
     jitter_ms: f32,
     peer_loss_rate: f32,
     samples: u64,
@@ -341,12 +621,14 @@ impl PeerTelemetryTracker {
     pub(crate) fn new() -> Self {
         Self {
             next_probe_id: 1,
+            burst_estimator: BurstLossEstimator::new(),
             ..Self::default()
         }
     }
 
     /// Records an authenticated, replay-verified inbound packet sequence number.
     pub(crate) fn record_inbound_seq(&mut self, seq: u64) {
+        self.burst_estimator.record_seq(seq);
         match self.rx_window_base_seq {
             None => {
                 self.rx_window_base_seq = Some(seq);
@@ -411,19 +693,28 @@ impl PeerTelemetryTracker {
         }
     }
 
-    /// Incorporates an authenticated echo reply to update EWMA RTT, jitter, and peer loss rate.
+    /// Incorporates an authenticated echo reply to update EWMA RTT, windowed `min_rtt`, queueing
+    /// delay, jitter, and peer loss rate.
     pub(crate) fn record_echo(&mut self, echo: &TelemetryFrame, now_ms: u64) {
         let sample_rtt = now_ms.saturating_sub(echo.echo_ts_ms) as f32;
         let sample_loss = (echo.rx_loss_ppm as f32) / 1_000_000.0;
 
         if self.samples == 0 {
             self.srtt_ms = sample_rtt;
+            self.min_rtt_ms = sample_rtt;
+            self.min_rtt_updated_ms = now_ms;
             self.jitter_ms = 0.0;
             self.peer_loss_rate = sample_loss;
         } else {
             let err = (sample_rtt - self.srtt_ms).abs();
             self.jitter_ms = 0.75 * self.jitter_ms + 0.25 * err;
             self.srtt_ms = 0.80 * self.srtt_ms + 0.20 * sample_rtt;
+            if sample_rtt <= self.min_rtt_ms
+                || now_ms.saturating_sub(self.min_rtt_updated_ms) >= MIN_RTT_WINDOW_MS
+            {
+                self.min_rtt_ms = sample_rtt;
+                self.min_rtt_updated_ms = now_ms;
+            }
             if echo.rx_packets_delta > 0 || sample_loss > 0.0 {
                 self.peer_loss_rate = 0.70 * self.peer_loss_rate + 0.30 * sample_loss;
             }
@@ -433,11 +724,22 @@ impl PeerTelemetryTracker {
 
     /// Produces an immutable [`LinkMetrics`] snapshot for this peer.
     pub(crate) fn metrics(&self, peer_node_id: [u8; 32], outbound_backlog: usize) -> LinkMetrics {
+        let burst = self.burst_estimator.snapshot();
+        let queueing_delay_ms = if self.samples > 0 {
+            (self.srtt_ms - self.min_rtt_ms).max(0.0)
+        } else {
+            0.0
+        };
         LinkMetrics {
             peer_node_id,
             srtt_ms: self.srtt_ms,
+            min_rtt_ms: self.min_rtt_ms,
+            queueing_delay_ms,
             jitter_ms: self.jitter_ms,
             loss_rate: self.peer_loss_rate,
+            rx_mean_burst_len: burst.mean_burst_len,
+            rx_burst_continuation_prob: burst.p_bad_given_bad,
+            rx_lag1_autocorr: burst.lag1_autocorr,
             outbound_backlog,
             samples: self.samples,
         }
@@ -514,5 +816,96 @@ mod tests {
         let echo = peer_b.build_echo(&a_probe);
         assert_eq!(echo.rx_packets_delta, 16);
         assert!((echo.rx_loss_ppm as f32 / 1_000_000.0 - (5.0 / 21.0)).abs() < 0.005);
+    }
+
+    #[test]
+    fn burst_loss_estimator_distinguishes_iid_vs_burst_and_tolerates_reorder() {
+        // 1. Reorder tolerance: swapping adjacent packets produces zero phantom loss.
+        let mut reorder_est = BurstLossEstimator::with_config(4, 1.0);
+        for seq in [1, 2, 3, 5, 4, 6, 8, 7, 9, 10, 11, 12] {
+            reorder_est.record_seq(seq);
+        }
+        reorder_est.flush_horizon();
+        let rs = reorder_est.snapshot();
+        assert_eq!(rs.loss_rate, 0.0);
+        assert_eq!(rs.max_burst_len, 0);
+
+        // 2. Correlated burst loss (4-packet bursts every 40 packets -> 10% loss, mean_burst = 4.0, p_bb = 0.75).
+        let mut burst_est = BurstLossEstimator::with_config(4, 1.0);
+        for seq in 1..=400u64 {
+            let phase = (seq - 1) % 40;
+            if !(10..14).contains(&phase) {
+                burst_est.record_seq(seq);
+            }
+        }
+        burst_est.flush_horizon();
+        let bs = burst_est.snapshot();
+        assert!((bs.loss_rate - 0.10).abs() < 0.01, "got {}", bs.loss_rate);
+        assert!((bs.p_bad_given_bad - 0.75).abs() < 0.02, "got {}", bs.p_bad_given_bad);
+        assert!((bs.mean_burst_len - 4.0).abs() < 0.15, "got {}", bs.mean_burst_len);
+        assert!(bs.lag1_autocorr > 0.65, "expected high autocorr, got {}", bs.lag1_autocorr);
+        assert_eq!(bs.max_burst_len, 4);
+
+        // 3. Isolated 1-packet drops every 10 packets -> same 10% loss, but mean_burst = 1.0, p_bb = 0.0!
+        let mut iso_est = BurstLossEstimator::with_config(4, 1.0);
+        for seq in 1..=400u64 {
+            if !seq.is_multiple_of(10) {
+                iso_est.record_seq(seq);
+            }
+        }
+        iso_est.flush_horizon();
+        let is = iso_est.snapshot();
+        assert!((is.loss_rate - 0.10).abs() < 0.01);
+        assert_eq!(is.p_bad_given_bad, 0.0);
+        assert!((is.mean_burst_len - 1.0).abs() < 0.05);
+        assert!(is.lag1_autocorr <= 0.0);
+    }
+
+    #[test]
+    fn min_rtt_and_queueing_delay_track_congestion_and_window_refresh() {
+        let mut tx = PeerTelemetryTracker::new();
+        // Baseline propagation RTT = 20ms
+        let e1 = TelemetryFrame {
+            is_echo: true,
+            probe_id: 1,
+            echo_ts_ms: 1_000,
+            rx_loss_ppm: 0,
+            rx_packets_delta: 10,
+        };
+        tx.record_echo(&e1, 1_020);
+        let m1 = tx.metrics([1u8; 32], 0);
+        assert!((m1.min_rtt_ms - 20.0).abs() < 0.1);
+        assert_eq!(m1.queueing_delay_ms, 0.0);
+
+        // Congestion spikes RTT to 70ms -> srtt rises while min_rtt remains 20ms.
+        for i in 2..=6u32 {
+            let e = TelemetryFrame {
+                is_echo: true,
+                probe_id: i,
+                echo_ts_ms: 1_000 + u64::from(i) * 100,
+                rx_loss_ppm: 0,
+                rx_packets_delta: 10,
+            };
+            tx.record_echo(&e, 1_000 + u64::from(i) * 100 + 70);
+        }
+        let m2 = tx.metrics([1u8; 32], 4);
+        assert!((m2.min_rtt_ms - 20.0).abs() < 0.1);
+        assert!(
+            m2.queueing_delay_ms > 25.0,
+            "expected queueing_delay > 25ms, got {}",
+            m2.queueing_delay_ms
+        );
+
+        // After MIN_RTT_WINDOW_MS elapses on a permanently longer path (45ms), min_rtt refreshes.
+        let e_late = TelemetryFrame {
+            is_echo: true,
+            probe_id: 7,
+            echo_ts_ms: 20_000,
+            rx_loss_ppm: 0,
+            rx_packets_delta: 10,
+        };
+        tx.record_echo(&e_late, 20_045);
+        let m3 = tx.metrics([1u8; 32], 0);
+        assert!((m3.min_rtt_ms - 45.0).abs() < 0.1);
     }
 }

@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [1.1.0] — 2026-12-29
+
+### Added
+- **End-to-End Unified Monotonic Stage Attribution (`hermes-net-core::observability`)**: Added process-wide monotonic microsecond clock (`monotonic_now_us`, `monotonic_us_of`), send-side `SendStageRecord` + `SendStageHook` + bounded `RingSendStageRecorder` (`enqueue → fragment → wire_tx_start → wire_tx_end`), and receive-side `RecvStageTimestamps` embedded in `DeliveryMeta::stages` (`first_wire_rx → last_wire_rx → reassemble_done → deliver`) with exact `sequence_id` / `msg_id` correlation and zero steady-state overhead when unhooked.
+- **Online Burst-Loss & Queueing-Delay Estimation (`hermes-net-core::telemetry`)**: Added reorder-tolerant `BurstLossEstimator` & `BurstLossSnapshot` estimating marginal loss $\hat{p}_{\text{loss}}$, conditional burst continuation $\hat{p}_{B \mid B}$, mean burst length $\hat{L}_{\text{burst}}$, and lag-1 autocorrelation $\hat{\rho}_1$, plus BBR-style 10 s windowed `min_rtt_ms` and `queueing_delay_ms = (srtt_ms - min_rtt_ms).max(0.0)` on `LinkMetrics` and Prometheus/OpenMetrics (`hermes_peer_min_rtt_ms`, `hermes_peer_queueing_delay_ms`, `hermes_peer_rx_mean_burst_len`, `hermes_peer_rx_burst_continuation_prob`).
+- **Theory-Verified Deterministic Channel Library (`hermes-net-transport::channel_sim`)**: Unified `MarkovKernel` transition semantics across `ChannelSimTransport`, `ExogenousChannelTransport`, and built-in `LossModel::analytics()` / `LossModel::self_check()` (closed-form stationary loss & lag-1 autocorrelation verification); added collision-resistant `derive_channel_seed` and native exogenous time-indexed replay (`ExogenousChannelTransport` supporting `iid_packet_v2`, `iid_slot_v2`, and `markov_v1` with isolated jitter PRNG).
+- **Pluggable Core Policy Traits (`hermes-net-core::policy`)**: Abstracted `FecPolicy`, `PacingPolicy`, and `RecoveryPolicy` traits (with zero-overhead defaults `StaticFecPolicy`, `BurstPacingPolicy`, `DefaultRecoveryPolicy`), bundled into `PortPolicies` and activated via `HermesPort::spawn_with_policies` and `HermesPort::bind_udp_with_policies`.
+- **Python SDK (`hermes-py`) Parity**: Exposed `monotonic_now_us()`, `PyHermesPort(..., record_send_stages=N)` + `drain_send_stage_records()`, `delivery_meta["stages"]`, and burst/queueing fields in `link_metrics()` / `link_advice()`.
+- **Documentation**: Added [`docs/v1.1.0-plan.md`](docs/v1.1.0-plan.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+### Fixed
+- **Hitless PFS Key Rotation & Codebook Evolution Grace Window**: Retained up to 2 preceding receive epochs (`KEY_ROTATION_GRACE_WINDOW = 5s`, each preserving its own `ReplayFilter`) during hot re-handshakes in `PortDriver`, eliminating spurious `packets_dropped_crypto` drops for legitimate in-flight packets during simultaneous multi-node re-keying while actively expiring old receive keys to preserve forward secrecy.
+
+---
+
 ## [1.0.0] — 2026-12-23
 
 ### Added

@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hermes_net_core::{
-    AlignmentPolicy, AlignmentStatus, ControlMessage, DeliveryMeta, DeliveryPolicy, FecConfig,
-    FragmentPacingConfig, HermesError, HermesPort, HermesPortConfig, HermesSender,
-    KeyRotationPolicy, LanDiscovery, LanDiscoveryConfig, LinkAdvice, OutboundQueuePolicy,
-    PeerEvent, RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions,
+    monotonic_now_us as core_monotonic_now_us, AlignmentPolicy, AlignmentStatus, ControlMessage,
+    DeliveryMeta, DeliveryPolicy, FecConfig, FragmentPacingConfig, HermesError, HermesPort,
+    HermesPortConfig, HermesSender, KeyRotationPolicy, LanDiscovery, LanDiscoveryConfig,
+    LinkAdvice, OutboundQueuePolicy, PeerEvent, PortPolicies, RingSendStageRecorder,
+    RoutingPolicy, SemanticGate, SemanticGateConfig, SemanticProfile, SendOptions,
     DEFAULT_DISCOVERY_PORT, DEFAULT_MAX_FRAGMENT_PAYLOAD, DEFAULT_SEND_PRIORITY,
 };
 use hermes_net_guard::NodeIdentity;
@@ -162,6 +163,13 @@ pub fn compute_kb_hash<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes>
     PyBytes::new_bound(py, &profile.kb_hash)
 }
 
+/// Returns the current timestamp in microseconds on Hermes-Net's unified process-wide monotonic clock
+/// (matching `delivery_meta["stages"]` and `drain_send_stage_records()`).
+#[pyfunction]
+pub fn monotonic_now_us() -> u64 {
+    core_monotonic_now_us()
+}
+
 /// High-performance, multi-peer, forward-secret semantic networking port exposed to Python MARL agents.
 #[pyclass]
 pub struct PyHermesPort {
@@ -170,6 +178,7 @@ pub struct PyHermesPort {
     identity: NodeIdentity,
     alignment_policy: AlignmentPolicy,
     semantic_profile: Mutex<Option<SemanticProfile>>,
+    send_stage_recorder: Option<Arc<RingSendStageRecorder>>,
     sender: HermesSender,
     receiver: Arc<tokio::sync::Mutex<HermesPort>>,
     control_receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<ControlMessage>>>,
@@ -213,7 +222,8 @@ impl PyHermesPort {
         relay_addr=None,
         shm_ring_capacity=None,
         direct_upgrade_interval_ms=Some(2000),
-        direct_fallback_timeout_ms=Some(4000)
+        direct_fallback_timeout_ms=Some(4000),
+        record_send_stages=0
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -250,6 +260,7 @@ impl PyHermesPort {
         shm_ring_capacity: Option<usize>,
         direct_upgrade_interval_ms: Option<u64>,
         direct_fallback_timeout_ms: Option<u64>,
+        record_send_stages: usize,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
         let identity = NodeIdentity::generate();
@@ -345,6 +356,14 @@ impl PyHermesPort {
         };
         config = config.with_delivery_policy(policy);
 
+        let (send_stage_recorder, policies) = if record_send_stages > 0 {
+            let rec = Arc::new(RingSendStageRecorder::new(record_send_stages));
+            let hook: Arc<dyn hermes_net_core::SendStageHook> = rec.clone();
+            (Some(rec), PortPolicies::new().with_send_stage_hook(hook))
+        } else {
+            (None, PortPolicies::default())
+        };
+
         let mut secret = identity.to_secret_bytes();
         let mut port = rt
             .block_on(async {
@@ -354,7 +373,7 @@ impl PyHermesPort {
                         let cap = shm_ring_capacity.unwrap_or(DEFAULT_SHM_RING_CAPACITY);
                         let transport = ShmTransport::bind_with_capacity(listen_addr, cap, true)
                             .map_err(HermesError::from)?;
-                        return HermesPort::spawn(transport, config);
+                        return HermesPort::spawn_with_policies(transport, config, policies);
                     }
                     #[cfg(not(unix))]
                     {
@@ -369,7 +388,7 @@ impl PyHermesPort {
                     {
                         let transport = UnixDatagramTransport::bind(listen_addr)
                             .map_err(HermesError::from)?;
-                        return HermesPort::spawn(transport, config);
+                        return HermesPort::spawn_with_policies(transport, config, policies);
                     }
                     #[cfg(not(unix))]
                     {
@@ -388,7 +407,7 @@ impl PyHermesPort {
                     .await
                     .map_err(HermesError::from);
                     secret.fill(0);
-                    return HermesPort::spawn(transport?, config);
+                    return HermesPort::spawn_with_policies(transport?, config, policies);
                 }
                 secret.fill(0);
                 let transport = if recv_buf_bytes.is_some() || send_buf_bytes.is_some() {
@@ -400,7 +419,7 @@ impl PyHermesPort {
                         .await
                         .map_err(HermesError::from)?
                 };
-                HermesPort::spawn(transport, config)
+                HermesPort::spawn_with_policies(transport, config, policies)
             })
             .map_err(map_hermes_err)?;
         let sender = port.sender();
@@ -414,6 +433,7 @@ impl PyHermesPort {
             identity,
             alignment_policy: policy_enum,
             semantic_profile: Mutex::new(profile),
+            send_stage_recorder,
             sender,
             receiver: Arc::new(tokio::sync::Mutex::new(port)),
             control_receiver: Arc::new(tokio::sync::Mutex::new(control_rx)),
@@ -1001,17 +1021,52 @@ impl PyHermesPort {
         Ok(d)
     }
 
-    /// Returns a list of per-peer real-time network telemetry dicts (EWMA RTT, jitter, loss, backlog).
+    /// Returns a list of per-peer real-time network telemetry dicts (EWMA RTT, min RTT,
+    /// queueing delay, jitter, loss, burst-loss structure, and backlog).
     pub fn link_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty_bound(py);
         for m in self.sender.link_metrics() {
             let d = PyDict::new_bound(py);
             d.set_item("peer_node_id", m.peer_node_id.to_vec())?;
             d.set_item("srtt_ms", m.srtt_ms)?;
+            d.set_item("min_rtt_ms", m.min_rtt_ms)?;
+            d.set_item("queueing_delay_ms", m.queueing_delay_ms)?;
             d.set_item("jitter_ms", m.jitter_ms)?;
             d.set_item("loss_rate", m.loss_rate)?;
+            d.set_item("rx_mean_burst_len", m.rx_mean_burst_len)?;
+            d.set_item("rx_burst_continuation_prob", m.rx_burst_continuation_prob)?;
+            d.set_item("rx_lag1_autocorr", m.rx_lag1_autocorr)?;
             d.set_item("outbound_backlog", m.outbound_backlog)?;
             d.set_item("samples", m.samples)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// Drains recorded send-side monotonic microsecond stage records (populated when constructed
+    /// with `record_send_stages > 0`).
+    pub fn drain_send_stage_records<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty_bound(py);
+        let Some(rec) = &self.send_stage_recorder else {
+            return Ok(list);
+        };
+        for r in rec.drain() {
+            let d = PyDict::new_bound(py);
+            d.set_item("target_node", PyBytes::new_bound(py, &r.target_node))?;
+            d.set_item("task_id", r.task_id)?;
+            d.set_item("sequence_id", r.sequence_id)?;
+            d.set_item("msg_id", r.msg_id)?;
+            d.set_item("data_fragments", r.data_fragments)?;
+            d.set_item("fec_parity_shards", r.fec_parity_shards)?;
+            d.set_item("payload_bytes", r.payload_bytes)?;
+            d.set_item("wire_bytes", r.wire_bytes)?;
+            d.set_item("enqueue_us", r.enqueue_us)?;
+            d.set_item("fragment_us", r.fragment_us)?;
+            d.set_item("wire_tx_start_us", r.wire_tx_start_us)?;
+            d.set_item("wire_tx_end_us", r.wire_tx_end_us)?;
+            d.set_item("queue_and_encode_latency_us", r.queue_and_encode_latency_us())?;
+            d.set_item("wire_tx_duration_us", r.wire_tx_duration_us())?;
+            d.set_item("total_send_latency_us", r.total_send_latency_us())?;
             list.append(d)?;
         }
         Ok(list)
@@ -1142,8 +1197,16 @@ fn link_advice_to_py<'py>(py: Python<'py>, a: LinkAdvice) -> PyResult<Bound<'py,
     d.set_item("fec_parity_ratio", a.fec_parity_ratio)?;
     d.set_item("congestion_score", a.congestion_score)?;
     d.set_item("srtt_ms", a.metrics.srtt_ms)?;
+    d.set_item("min_rtt_ms", a.metrics.min_rtt_ms)?;
+    d.set_item("queueing_delay_ms", a.metrics.queueing_delay_ms)?;
     d.set_item("jitter_ms", a.metrics.jitter_ms)?;
     d.set_item("loss_rate", a.metrics.loss_rate)?;
+    d.set_item("rx_mean_burst_len", a.metrics.rx_mean_burst_len)?;
+    d.set_item(
+        "rx_burst_continuation_prob",
+        a.metrics.rx_burst_continuation_prob,
+    )?;
+    d.set_item("rx_lag1_autocorr", a.metrics.rx_lag1_autocorr)?;
     d.set_item("outbound_backlog", a.metrics.outbound_backlog)?;
     d.set_item("samples", a.metrics.samples)?;
     Ok(d)
@@ -1166,6 +1229,17 @@ fn delivery_meta_to_py<'py>(py: Python<'py>, meta: &DeliveryMeta) -> PyResult<Bo
         "missing_fragment_indices",
         meta.missing_fragment_indices.clone(),
     )?;
+    let s = PyDict::new_bound(py);
+    s.set_item("first_sequence_id", meta.stages.first_sequence_id)?;
+    s.set_item("last_sequence_id", meta.stages.last_sequence_id)?;
+    s.set_item("msg_id", meta.stages.msg_id)?;
+    s.set_item("first_wire_rx_us", meta.stages.first_wire_rx_us)?;
+    s.set_item("last_wire_rx_us", meta.stages.last_wire_rx_us)?;
+    s.set_item("reassemble_done_us", meta.stages.reassemble_done_us)?;
+    s.set_item("deliver_us", meta.stages.deliver_us)?;
+    s.set_item("reassemble_latency_us", meta.stages.reassemble_latency_us())?;
+    s.set_item("deliver_latency_us", meta.stages.deliver_latency_us())?;
+    d.set_item("stages", s)?;
     Ok(d)
 }
 
@@ -1617,5 +1691,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DlpackTensor>()?;
     m.add_class::<PyPeerEventStream>()?;
     m.add_function(wrap_pyfunction!(compute_kb_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(monotonic_now_us, m)?)?;
     Ok(())
 }

@@ -41,8 +41,10 @@ pub mod udp;
 pub mod unix;
 
 pub use channel_sim::{
-    BandwidthMode, ChannelSimConfig, ChannelSimStats, ChannelSimStatsHandle, ChannelSimTransport,
-    LossModel, DEFAULT_BUCKET_BURST_BYTES,
+    derive_channel_seed, BandwidthMode, ChannelSelfCheckReport, ChannelSimConfig, ChannelSimStats,
+    ChannelSimStatsHandle, ChannelSimTransport, ExogenousChannelConfig, ExogenousChannelMode,
+    ExogenousChannelStatsHandle, ExogenousChannelTransport, LossModel, LossModelAnalytics,
+    DEFAULT_BUCKET_BURST_BYTES,
 };
 pub use error::{TransportError, TransportResult};
 pub use inproc::{InProcessTransport, LocalBus, DEFAULT_INPROC_CHANNEL_CAPACITY};

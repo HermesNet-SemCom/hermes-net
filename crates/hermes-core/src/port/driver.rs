@@ -34,9 +34,16 @@ use crate::fec::generate_prefix_fec_shards;
 use crate::fragment::{
     split_payload_into_fragments, DeliveryPolicy, ReassembledPacket, ReassemblyBuffer,
 };
+use crate::observability::{
+    monotonic_now_us, RecvStageTimestamps, SendStageHook, SendStageRecord,
+};
 use crate::packet::{
     PacketHeader, SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_CONTROL_PLANE,
-    FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY, PACKET_HEADER_SIZE,
+    FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY,
+    PACKET_HEADER_SIZE,
+};
+use crate::policy::{
+    BurstPacingPolicy, FecDecisionContext, PacingContext, PacingPolicy, PortPolicies,
 };
 use crate::port::scheduler::OutboundScheduler;
 use crate::port::{
@@ -88,6 +95,14 @@ enum WireFrame {
 enum WireBatch {
     Single(WireFrame),
     Many(Vec<WireFrame>),
+    /// Outbound data frames accompanied by optional deadline context (for custom [`PacingPolicy`])
+    /// and per-peer [`SendStageRecord`] metadata (for [`SendStageHook`]).
+    Tracked {
+        frames: Vec<WireFrame>,
+        deadline: Option<Instant>,
+        /// `(frame_count, partial_record)` slices aligned in exact order with `frames`.
+        stage_records: Vec<(usize, SendStageRecord)>,
+    },
 }
 
 struct PreviousRecvEpoch {
@@ -304,12 +319,20 @@ impl PendingHandshake {
 /// across every destination peer in a broadcast mesh.
 enum PreparedPayload {
     /// Fits within a single UDP datagram (already LZ4-compressed if `flags & FLAG_COMPRESSED != 0`).
-    Single { flags: u8, body: Bytes },
+    Single {
+        flags: u8,
+        body: Bytes,
+        payload_bytes: usize,
+        fragment_us: u64,
+    },
     /// Pre-split fragments and optional GF(2⁸) Prefix UEP-FEC parity shards ready for per-peer AEAD.
     Fragmented {
+        msg_id: u32,
         flags: u8,
         frags: Vec<Bytes>,
         parity_shards: Vec<Bytes>,
+        payload_bytes: usize,
+        fragment_us: u64,
     },
 }
 
@@ -330,7 +353,7 @@ async fn emit_wire_frame<T: Transport>(
     transport: &T,
     frame: WireFrame,
     stats: &HermesPortStats,
-) {
+) -> (usize, bool) {
     match frame {
         WireFrame::EncryptedData {
             peer_addr,
@@ -341,6 +364,7 @@ async fn emit_wire_frame<T: Transport>(
         } => match transmit_encrypted(transport, &peer_addr, packet).await {
             Err(err) => {
                 warn!(peer = %peer_addr, %err, "failed sending encrypted packet");
+                (0, is_control)
             }
             Ok(wire_len) => {
                 if is_control {
@@ -358,16 +382,19 @@ async fn emit_wire_frame<T: Transport>(
                         stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                (wire_len, is_control)
             }
         },
         WireFrame::SignedHandshake { peer_addr, frame } => {
-            let wire_len = frame.len() as u64;
+            let wire_len = frame.len();
             if let Err(err) = transport.send_packet(&peer_addr, frame).await {
                 trace!(peer = %peer_addr, %err, "handshake wire send failed");
+                (0, true)
             } else {
                 stats
                     .control_bytes_sent
-                    .fetch_add(wire_len, Ordering::Relaxed);
+                    .fetch_add(wire_len as u64, Ordering::Relaxed);
+                (wire_len, true)
             }
         }
     }
@@ -383,8 +410,11 @@ async fn run_wire_writer<T: Transport>(
     mut ctrl_rx: mpsc::Receiver<WireFrame>,
     mut data_rx: mpsc::Receiver<WireBatch>,
     fragment_pacing: Option<FragmentPacingConfig>,
+    pacing_policy: Option<Arc<dyn PacingPolicy>>,
+    send_stage_hook: Option<Arc<dyn SendStageHook>>,
     stats: Arc<HermesPortStats>,
 ) {
+    let default_pacing = BurstPacingPolicy(fragment_pacing);
     loop {
         // Prefer `ctrl_rx` first (`SignedHandshake` and saturated-backpressure keepalives) so a
         // handshake reply always hits the wire ahead of an immediately following `SubscriptionSync`
@@ -395,7 +425,9 @@ async fn run_wire_writer<T: Transport>(
 
             maybe_ctrl = ctrl_rx.recv() => {
                 match maybe_ctrl {
-                    Some(frame) => emit_wire_frame(transport.as_ref(), frame, &stats).await,
+                    Some(frame) => {
+                        let _ = emit_wire_frame(transport.as_ref(), frame, &stats).await;
+                    }
                     None => break,
                 }
             }
@@ -403,18 +435,79 @@ async fn run_wire_writer<T: Transport>(
             maybe_batch = data_rx.recv() => {
                 match maybe_batch {
                     Some(WireBatch::Single(frame)) => {
-                        emit_wire_frame(transport.as_ref(), frame, &stats).await;
+                        let _ = emit_wire_frame(transport.as_ref(), frame, &stats).await;
                     }
                     Some(WireBatch::Many(frames)) => {
                         let total = frames.len();
                         let pacing = fragment_pacing
                             .filter(|p| p.burst_fragments > 0 && !p.pace_delay.is_zero() && total > p.burst_fragments);
                         for (idx, frame) in frames.into_iter().enumerate() {
-                            emit_wire_frame(transport.as_ref(), frame, &stats).await;
-                            if let Some(p) = pacing {
+                            let (wire_len, is_control) =
+                                emit_wire_frame(transport.as_ref(), frame, &stats).await;
+                            let delay = if let Some(custom) = &pacing_policy {
+                                custom.delay_after_send(&PacingContext {
+                                    batch_len: total,
+                                    fragment_index: idx,
+                                    datagram_bytes: wire_len,
+                                    is_control,
+                                    remaining_budget: None,
+                                })
+                            } else if let Some(p) = pacing {
                                 if (idx + 1) % p.burst_fragments == 0 && idx + 1 < total {
-                                    tokio::time::sleep(p.pace_delay).await;
+                                    p.pace_delay
+                                } else {
+                                    Duration::ZERO
                                 }
+                            } else {
+                                Duration::ZERO
+                            };
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    }
+                    Some(WireBatch::Tracked {
+                        frames,
+                        deadline,
+                        stage_records,
+                    }) => {
+                        let total = frames.len();
+                        let mut frame_iter = frames.into_iter();
+                        let mut global_idx = 0usize;
+                        for (count, mut record) in stage_records {
+                            let mut wire_bytes_sum = 0usize;
+                            let tx_start = monotonic_now_us();
+                            for _ in 0..count {
+                                let Some(frame) = frame_iter.next() else {
+                                    break;
+                                };
+                                let (wire_len, is_control) =
+                                    emit_wire_frame(transport.as_ref(), frame, &stats).await;
+                                wire_bytes_sum = wire_bytes_sum.saturating_add(wire_len);
+                                let remaining_budget =
+                                    deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+                                let pctx = PacingContext {
+                                    batch_len: total,
+                                    fragment_index: global_idx,
+                                    datagram_bytes: wire_len,
+                                    is_control,
+                                    remaining_budget,
+                                };
+                                let delay = match &pacing_policy {
+                                    Some(custom) => custom.delay_after_send(&pctx),
+                                    None => default_pacing.delay_after_send(&pctx),
+                                };
+                                global_idx += 1;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                            }
+                            let tx_end = monotonic_now_us();
+                            if let Some(hook) = &send_stage_hook {
+                                record.wire_bytes = wire_bytes_sum;
+                                record.wire_tx_start_us = tx_start;
+                                record.wire_tx_end_us = tx_end;
+                                hook.on_send_complete(record);
                             }
                         }
                     }
@@ -434,6 +527,7 @@ pub(super) struct PortDriver<T: Transport> {
     _writer_guard: TaskAbortGuard,
     local_addr: String,
     config: HermesPortConfig,
+    policies: PortPolicies,
     my_node_id: [u8; 32],
     next_msg_id: u32,
     subscribed_tasks: HashSet<u32>,
@@ -456,6 +550,7 @@ impl<T: Transport> PortDriver<T> {
         transport: T,
         local_addr: String,
         config: HermesPortConfig,
+        policies: PortPolicies,
         cmd_rx: mpsc::Receiver<RuntimeCommand>,
         inbound_tx: mpsc::Sender<ReceivedPacket>,
         control_tx: mpsc::Sender<ControlMessage>,
@@ -483,6 +578,8 @@ impl<T: Transport> PortDriver<T> {
             ctrl_wire_rx,
             data_wire_rx,
             config.fragment_pacing,
+            policies.pacing_policy.clone(),
+            policies.send_stage_hook.clone(),
             Arc::clone(&stats),
         ));
 
@@ -493,6 +590,7 @@ impl<T: Transport> PortDriver<T> {
             _writer_guard: TaskAbortGuard(writer_handle),
             local_addr,
             config,
+            policies,
             my_node_id,
             next_msg_id: 1,
             subscribed_tasks,
@@ -1392,7 +1490,11 @@ impl<T: Transport> PortDriver<T> {
             previous_recvs,
             send_seq: 1,
             replay_filter: ReplayFilter::new(self.config.max_time_drift_ms),
-            reassembler: ReassemblyBuffer::new(self.config.delivery_policy, 64),
+            reassembler: ReassemblyBuffer::with_recovery_policy(
+                self.config.delivery_policy,
+                self.policies.recovery_policy.clone(),
+                64,
+            ),
             telemetry: PeerTelemetryTracker::new(),
         };
 
@@ -1448,6 +1550,7 @@ impl<T: Transport> PortDriver<T> {
     }
 
     fn handle_inbound_data(&mut self, src_addr: &str, header: &PacketHeader, raw: Bytes) {
+        let wire_rx_us = monotonic_now_us();
         let Some(peer) = self.peers.get_mut(&header.source_node) else {
             self.stats
                 .packets_dropped_crypto
@@ -1563,17 +1666,17 @@ impl<T: Transport> PortDriver<T> {
             self.stats
                 .data_bytes_recv
                 .fetch_add(wire_len, Ordering::Relaxed);
-            self.handle_inbound_fec_parity(src_addr, &verified_header, body);
+            self.handle_inbound_fec_parity(src_addr, &verified_header, body, wire_rx_us);
         } else if verified_header.is_fragmented() {
             self.stats
                 .data_bytes_recv
                 .fetch_add(wire_len, Ordering::Relaxed);
-            self.handle_inbound_fragment(src_addr, &verified_header, body);
+            self.handle_inbound_fragment(src_addr, &verified_header, body, wire_rx_us);
         } else {
             self.stats
                 .data_bytes_recv
                 .fetch_add(wire_len, Ordering::Relaxed);
-            self.handle_inbound_single_payload(src_addr, verified_header, body);
+            self.handle_inbound_single_payload(src_addr, verified_header, body, wire_rx_us);
         }
     }
 
@@ -1742,13 +1845,17 @@ impl<T: Transport> PortDriver<T> {
         src_addr: &str,
         verified_header: &PacketHeader,
         body: Bytes,
+        wire_rx_us: u64,
     ) {
         let Some(peer) = self.peers.get_mut(&verified_header.source_node) else {
             return;
         };
-        let res = peer
-            .reassembler
-            .insert_fec_parity(verified_header, body, Instant::now());
+        let res = peer.reassembler.insert_fec_parity_with_stages(
+            verified_header,
+            body,
+            Instant::now(),
+            wire_rx_us,
+        );
         let fec_recovered = peer.reassembler.take_newly_recovered_fec_fragments();
         if fec_recovered > 0 {
             self.stats
@@ -1756,7 +1863,7 @@ impl<T: Transport> PortDriver<T> {
                 .fetch_add(fec_recovered, Ordering::Relaxed);
         }
         match res {
-            Ok(Some(reassembled)) => self.deliver_reassembled(reassembled),
+            Ok(Some((reassembled, stages))) => self.deliver_reassembled(reassembled, stages),
             Ok(None) => {}
             Err(err) => {
                 self.stats
@@ -1772,13 +1879,17 @@ impl<T: Transport> PortDriver<T> {
         src_addr: &str,
         verified_header: &PacketHeader,
         body: Bytes,
+        wire_rx_us: u64,
     ) {
         let Some(peer) = self.peers.get_mut(&verified_header.source_node) else {
             return;
         };
-        let res = peer
-            .reassembler
-            .insert(verified_header, body, Instant::now());
+        let res = peer.reassembler.insert_with_stages(
+            verified_header,
+            body,
+            Instant::now(),
+            wire_rx_us,
+        );
         let fec_recovered = peer.reassembler.take_newly_recovered_fec_fragments();
         if fec_recovered > 0 {
             self.stats
@@ -1786,7 +1897,7 @@ impl<T: Transport> PortDriver<T> {
                 .fetch_add(fec_recovered, Ordering::Relaxed);
         }
         match res {
-            Ok(Some(reassembled)) => self.deliver_reassembled(reassembled),
+            Ok(Some((reassembled, stages))) => self.deliver_reassembled(reassembled, stages),
             Ok(None) => {}
             Err(err) => {
                 self.stats
@@ -1802,17 +1913,30 @@ impl<T: Transport> PortDriver<T> {
         src_addr: &str,
         verified_header: PacketHeader,
         body: Bytes,
+        wire_rx_us: u64,
     ) {
         let body_len = body.len();
+        let seq = verified_header.sequence_id;
         match SemanticPayload::decode(body) {
             Ok(payload) => {
+                let reassemble_done_us = monotonic_now_us();
                 self.stats.packets_received.fetch_add(1, Ordering::Relaxed);
+                let deliver_us = monotonic_now_us();
+                let stages = RecvStageTimestamps {
+                    first_sequence_id: seq,
+                    last_sequence_id: seq,
+                    msg_id: None,
+                    first_wire_rx_us: wire_rx_us,
+                    last_wire_rx_us: wire_rx_us,
+                    reassemble_done_us,
+                    deliver_us,
+                };
                 let received = ReceivedPacket {
                     packet: SemanticPacket {
                         header: verified_header,
                         payload,
                     },
-                    meta: DeliveryMeta::complete_single(body_len),
+                    meta: DeliveryMeta::complete_single_with_stages(body_len, stages),
                 };
                 if self.inbound_tx.try_send(received).is_err() {
                     warn!("HermesPort inbound channel full; dropping decrypted packet");
@@ -1827,14 +1951,19 @@ impl<T: Transport> PortDriver<T> {
         }
     }
 
-    fn deliver_reassembled(&self, reassembled: ReassembledPacket) {
+    fn deliver_reassembled(
+        &self,
+        reassembled: ReassembledPacket,
+        mut stages: RecvStageTimestamps,
+    ) {
         self.stats.packets_received.fetch_add(1, Ordering::Relaxed);
         if reassembled.is_partial {
             self.stats
                 .partial_packets_delivered
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let received = ReceivedPacket::from_reassembled(reassembled);
+        stages.deliver_us = monotonic_now_us();
+        let received = ReceivedPacket::from_reassembled_with_stages(reassembled, stages);
         if self.inbound_tx.try_send(received).is_err() {
             warn!("HermesPort inbound channel full; dropping reassembled packet");
         }
@@ -1844,10 +1973,10 @@ impl<T: Transport> PortDriver<T> {
         let now = Instant::now();
         let mut delivered_all = Vec::new();
         for peer in self.peers.values_mut() {
-            delivered_all.extend(peer.reassembler.flush_expired(now));
+            delivered_all.extend(peer.reassembler.flush_expired_with_stages(now));
         }
-        for item in delivered_all {
-            self.deliver_reassembled(item);
+        for (item, stages) in delivered_all {
+            self.deliver_reassembled(item, stages);
         }
     }
 
@@ -2137,15 +2266,21 @@ impl<T: Transport> PortDriver<T> {
             if want_compress {
                 let compressed = lz4_flex::block::compress_prepend_size(&encoded);
                 if compressed.len() < encoded.len() {
+                    let payload_bytes = compressed.len();
                     return Some(PreparedPayload::Single {
                         flags: req.flags,
                         body: Bytes::from(compressed),
+                        payload_bytes,
+                        fragment_us: monotonic_now_us(),
                     });
                 }
             }
+            let payload_bytes = encoded.len();
             return Some(PreparedPayload::Single {
                 flags: req.flags & !FLAG_COMPRESSED,
                 body: encoded,
+                payload_bytes,
+                fragment_us: monotonic_now_us(),
             });
         }
 
@@ -2155,9 +2290,12 @@ impl<T: Transport> PortDriver<T> {
         {
             let compressed = lz4_flex::block::compress_prepend_size(&encoded);
             if compressed.len() <= self.config.max_fragment_payload {
+                let payload_bytes = compressed.len();
                 return Some(PreparedPayload::Single {
                     flags: req.flags,
                     body: Bytes::from(compressed),
+                    payload_bytes,
+                    fragment_us: monotonic_now_us(),
                 });
             }
         }
@@ -2172,7 +2310,45 @@ impl<T: Transport> PortDriver<T> {
                 return None;
             }
         };
-        let parity_shards = match self.config.fec_config {
+
+        let effective_fec = if let Some(fec_policy) = &self.policies.fec_policy {
+            let backlog = self.scheduler.ready_backlog();
+            let link_metrics = match req.target {
+                SendTarget::Peer(id) => self
+                    .peers
+                    .get(&id)
+                    .map(|p| p.telemetry.metrics(p.peer_node_id, backlog)),
+                SendTarget::Broadcast => self
+                    .peers
+                    .values()
+                    .map(|p| p.telemetry.metrics(p.peer_node_id, backlog))
+                    .max_by(|a, b| {
+                        a.loss_rate
+                            .total_cmp(&b.loss_rate)
+                            .then_with(|| {
+                                a.rx_burst_continuation_prob
+                                    .total_cmp(&b.rx_burst_continuation_prob)
+                            })
+                            .then_with(|| a.srtt_ms.total_cmp(&b.srtt_ms))
+                    }),
+            };
+            let ctx = FecDecisionContext {
+                task_id: req.task_id,
+                frag_total: frags.len().min(u16::MAX as usize) as u16,
+                payload_bytes: encoded.len(),
+                is_critical: (req.flags & FLAG_CRITICAL_CONTROL) != 0,
+                priority: req.priority,
+                remaining_budget: req
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now())),
+                link_metrics,
+            };
+            fec_policy.decide_fec(&ctx)
+        } else {
+            self.config.fec_config
+        };
+
+        let parity_shards = match effective_fec {
             Some(cfg) => match generate_prefix_fec_shards(msg_id, &encoded, max_frag, cfg) {
                 Ok(p) => p,
                 Err(err) => {
@@ -2184,9 +2360,12 @@ impl<T: Transport> PortDriver<T> {
         };
 
         Some(PreparedPayload::Fragmented {
+            msg_id,
             flags: (req.flags & !FLAG_COMPRESSED) | FLAG_FRAGMENTED,
             frags,
             parity_shards,
+            payload_bytes: encoded.len(),
+            fragment_us: monotonic_now_us(),
         })
     }
 
@@ -2228,39 +2407,108 @@ impl<T: Transport> PortDriver<T> {
         };
         let ts = now_ms();
         let my_node_id = self.my_node_id;
+        let use_tracked =
+            self.policies.send_stage_hook.is_some() || self.policies.pacing_policy.is_some();
 
-        let batch = match req.target {
-            SendTarget::Peer(target_id) => self.peers.get_mut(&target_id).and_then(|peer| {
-                build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
-            }),
-            SendTarget::Broadcast if self.peers.len() == 1 => {
-                self.peers.values_mut().next().and_then(|peer| {
-                    build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
-                })
-            }
-            SendTarget::Broadcast => {
-                let mut frames = Vec::with_capacity(self.peers.len());
-                let mut skipped = 0u64;
-                for peer in self.peers.values_mut() {
-                    if !should_route_broadcast(peer, req.task_id, routing_policy, skip_misaligned) {
-                        skipped += 1;
-                        continue;
-                    }
-                    if let Some(peer_batch) =
-                        build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
-                    {
-                        match peer_batch {
-                            WireBatch::Single(f) => frames.push(f),
-                            WireBatch::Many(mut v) => frames.append(&mut v),
+        let batch = if use_tracked {
+            let mut frames = Vec::new();
+            let mut stage_records = Vec::new();
+            match req.target {
+                SendTarget::Peer(target_id) => {
+                    if let Some(peer) = self.peers.get_mut(&target_id) {
+                        if let Some((mut pframes, rec)) = build_peer_wire_frames_tracked(
+                            my_node_id,
+                            peer,
+                            req.task_id,
+                            req.enqueue_us,
+                            ts,
+                            &prepared,
+                        ) {
+                            let count = pframes.len();
+                            frames.append(&mut pframes);
+                            stage_records.push((count, rec));
                         }
                     }
                 }
-                if skipped > 0 {
-                    self.stats
-                        .packets_skipped_routing
-                        .fetch_add(skipped, Ordering::Relaxed);
+                SendTarget::Broadcast => {
+                    let mut skipped = 0u64;
+                    for peer in self.peers.values_mut() {
+                        if !should_route_broadcast(
+                            peer,
+                            req.task_id,
+                            routing_policy,
+                            skip_misaligned,
+                        ) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if let Some((mut pframes, rec)) = build_peer_wire_frames_tracked(
+                            my_node_id,
+                            peer,
+                            req.task_id,
+                            req.enqueue_us,
+                            ts,
+                            &prepared,
+                        ) {
+                            let count = pframes.len();
+                            frames.append(&mut pframes);
+                            stage_records.push((count, rec));
+                        }
+                    }
+                    if skipped > 0 {
+                        self.stats
+                            .packets_skipped_routing
+                            .fetch_add(skipped, Ordering::Relaxed);
+                    }
                 }
-                (!frames.is_empty()).then_some(WireBatch::Many(frames))
+            }
+            (!frames.is_empty()).then_some(WireBatch::Tracked {
+                frames,
+                deadline: req.deadline,
+                stage_records,
+            })
+        } else {
+            match req.target {
+                SendTarget::Peer(target_id) => self.peers.get_mut(&target_id).and_then(|peer| {
+                    build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
+                }),
+                SendTarget::Broadcast if self.peers.len() == 1 => {
+                    self.peers.values_mut().next().and_then(|peer| {
+                        build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
+                    })
+                }
+                SendTarget::Broadcast => {
+                    let mut frames = Vec::with_capacity(self.peers.len());
+                    let mut skipped = 0u64;
+                    for peer in self.peers.values_mut() {
+                        if !should_route_broadcast(
+                            peer,
+                            req.task_id,
+                            routing_policy,
+                            skip_misaligned,
+                        ) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if let Some(peer_batch) =
+                            build_peer_wire_batch(my_node_id, peer, req.task_id, ts, &prepared)
+                        {
+                            match peer_batch {
+                                WireBatch::Single(f) => frames.push(f),
+                                WireBatch::Many(mut v) => frames.append(&mut v),
+                                WireBatch::Tracked {
+                                    frames: mut v, ..
+                                } => frames.append(&mut v),
+                            }
+                        }
+                    }
+                    if skipped > 0 {
+                        self.stats
+                            .packets_skipped_routing
+                            .fetch_add(skipped, Ordering::Relaxed);
+                    }
+                    (!frames.is_empty()).then_some(WireBatch::Many(frames))
+                }
             }
         };
 
@@ -2343,7 +2591,7 @@ fn build_peer_wire_batch(
     prepared: &PreparedPayload,
 ) -> Option<WireBatch> {
     match prepared {
-        PreparedPayload::Single { flags, body } => {
+        PreparedPayload::Single { flags, body, .. } => {
             let Some(seq) = peer.next_send_seq() else {
                 warn!(peer = %peer.peer_addr, "AEAD sequence space exhausted; re-handshake required");
                 return None;
@@ -2368,6 +2616,7 @@ fn build_peer_wire_batch(
             flags,
             frags,
             parity_shards,
+            ..
         } => {
             let mut frames = Vec::with_capacity(frags.len() + parity_shards.len());
             let last_idx = frags.len().saturating_sub(1);
@@ -2428,6 +2677,59 @@ fn build_peer_wire_batch(
             (!frames.is_empty()).then_some(WireBatch::Many(frames))
         }
     }
+}
+
+fn build_peer_wire_frames_tracked(
+    my_node_id: [u8; 32],
+    peer: &mut PeerSession,
+    task_id: u32,
+    enqueue_us: u64,
+    ts: u64,
+    prepared: &PreparedPayload,
+) -> Option<(Vec<WireFrame>, SendStageRecord)> {
+    let first_seq = peer.send_seq;
+    let batch = build_peer_wire_batch(my_node_id, peer, task_id, ts, prepared)?;
+    let frames = match batch {
+        WireBatch::Single(f) => vec![f],
+        WireBatch::Many(v) => v,
+        WireBatch::Tracked { frames, .. } => frames,
+    };
+    let (msg_id, data_fragments, fec_parity_shards, payload_bytes, fragment_us) = match prepared {
+        PreparedPayload::Single {
+            payload_bytes,
+            fragment_us,
+            ..
+        } => (None, 1u16, 0u16, *payload_bytes, *fragment_us),
+        PreparedPayload::Fragmented {
+            msg_id,
+            frags,
+            parity_shards,
+            payload_bytes,
+            fragment_us,
+            ..
+        } => (
+            Some(*msg_id),
+            frags.len().min(u16::MAX as usize) as u16,
+            parity_shards.len().min(u16::MAX as usize) as u16,
+            *payload_bytes,
+            *fragment_us,
+        ),
+    };
+    let rec = SendStageRecord {
+        target_node: peer.peer_node_id,
+        task_id,
+        sequence_id: first_seq,
+        msg_id,
+        data_fragments,
+        fec_parity_shards,
+        payload_bytes,
+        wire_bytes: 0,
+        enqueue_us,
+        fragment_us,
+        wire_tx_start_us: 0,
+        wire_tx_end_us: 0,
+    };
+    Some((frames, rec))
 }
 
 #[inline]
